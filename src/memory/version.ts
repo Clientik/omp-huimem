@@ -6,7 +6,7 @@
 // прошлом ходу, и компакция могла перенести их в свою сводку. Без явной сводки изменений
 // модель продолжает работать по старым правилам, не зная, что они другие.
 // Соответствие package.json проверяет scripts/check-package.ts.
-export const PLUGIN_VERSION = '0.9.2';
+export const PLUGIN_VERSION = '0.9.3';
 
 // Одна строка на версию: только то, что меняет ПОВЕДЕНИЕ модели, уже видевшей прежний блок.
 // Не журнал изменений для человека — его место в README. Длина важна: строка попадает в блок.
@@ -30,6 +30,7 @@ export const UPGRADE_NOTES: Record<string, string> = {
   '0.9.0': 'this block now comes before the user request: act on the request, the block is context. AUTOMATIC WORK JOURNAL lines are navigation recorded by code when no checkpoint was saved; check files before relying on them. CONTEXT_NEARLY_FULL asks for one commit of unsaved durable work before compaction. Records named auto:<slug> are proposed by the memory curator from user quotes checked by code; treat them as proposals, confirm or correct the same ID when the user does',
   '0.9.1': 'AUTOMATIC WORK JOURNAL also lists passed checks: "files unchanged since" or "changed since …; rerun before relying on it"; right after compaction the journal of that run is shown even with a checkpoint. When a check failed and then passed, the curator may propose one procedure (auto:<slug>, proposed) quoting your own reply; it turns STALE when the checked files change. Related rows carry relation; a STALE match brings the current version of its changed basis. A task may carry when={paths:[globs]}: the first read or edit of a matching file starts with MEMORY_INTENTION_DUE — do it, then save a one-off task as done or keep a standing rule open. Among equal matches the question type decides: how — procedure, why — decision, what next — task',
   '0.9.2': 'a checkpoint line may end with [changed since this checkpoint: files; recheck claims about them]: its "checked" or "tests pass" no longer covers those files. Put what you just did in summary: a task created already done goes into the summary, not the registry; records sent without summary are saved without a checkpoint; resending the same content is reported as unchanged, not a conflict. The user can switch automation parts off (/huimem auto), so some notes may be absent',
+  '0.9.3': 'work journal entries stay whole within the existing limit: current task and newest failures precede file lists; omissions are marked. Virtual devices are not project files; bash exit code 0 supersedes a failure. Compaction reminders require current high usage and skip the first post-compaction context. Upgrade notices show at most the three newest releases with older omissions named. New captures redact Telegram bot tokens; older history is not rewritten',
 };
 
 // Сравнение версий по числовым частям: 0.6.10 новее 0.6.9, строковое сравнение этого не даёт.
@@ -60,6 +61,11 @@ export function upgradeNotes(from: string | undefined, to: string = PLUGIN_VERSI
 export function upgradeLine(from: string | undefined, to: string = PLUGIN_VERSION): string {
   const notes = upgradeNotes(from, to);
   if (!notes.length) return '';
-  return `PLUGIN_UPGRADED ${from ?? 'unknown'} -> ${to}: ${notes.join(' | ')}. ` +
+  // The full history remains available to callers of upgradeNotes; the injected notice
+  // cannot grow with every release and evict current rules and source records.
+  const recent = notes.slice(-UNKNOWN_SPAN);
+  const omitted = notes.length - recent.length;
+  return `PLUGIN_UPGRADED ${from ?? 'unknown'} -> ${to}: ${recent.join(' | ')}. ` +
+    (omitted ? `[${omitted} earlier upgrade notes omitted; see README release notes.] ` : '') +
     'Earlier turns in this conversation were produced under the previous rules; the rules in this block are the current ones.\n';
 }

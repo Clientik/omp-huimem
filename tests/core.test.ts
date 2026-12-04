@@ -239,16 +239,20 @@ test.each([
   ['GitHub fine-grained','github_pat_'+'A'.repeat(60)],
   ['Slack','xoxb-'+'1'.repeat(12)+'-'+'2'.repeat(12)+'-'+'a'.repeat(24)],
   ['AWS access credential','AKIA'+'A'.repeat(16)],
+  ['Telegram bot','123456789:'+'A'.repeat(34)+'-'],
+  ['Telegram API URL','https://api.telegram.org/bot123456789:'+'A'.repeat(34)+'_/getMe'],
   ['private key','-----BEGIN PRIVATE KEY-----\n'+'A'.repeat(64)+'\n-----END PRIVATE KEY-----'],
 ])('capture redacts a %s value before it can become original evidence',(_name,credential)=>withStore(s=>{
   const id=s.capture('source','user',`Before ${credential} After`);
-  expect(s.episode(id).text).toBe('Before [REDACTED] After');
+  const expected=_name==='Telegram API URL'
+    ? 'Before https://api.telegram.org/[REDACTED]/getMe After' : 'Before [REDACTED] After';
+  expect(s.episode(id).text).toBe(expected);
   expect(s.capture('retried','user',`Before ${credential} After`)).toBe(id);
-  expect(s.episodes('',{id}).text).toBe('Before [REDACTED] After');
+  expect(s.episodes('',{id}).text).toBe(expected);
 }));
 
 test('credential filtering preserves ordinary environment names, security advice and Unicode',()=>withStore(s=>{
-  const original='Configure DATABASE_URL locally. Do not run cat .env in shared logs. Family: 👨‍👩‍👧‍👦. Режим офлайн.';
+  const original='Configure DATABASE_URL locally. Do not run cat .env in shared logs. Family: 👨‍👩‍👧‍👦. Режим офлайн. Telegram bot ID 123456789; local port 127001:8080.';
   const id=s.capture('source','user',original);
   expect(s.episode(id).text).toBe(original);
 }));
@@ -263,8 +267,7 @@ test('an incomplete private key paste does not persist its remaining body',()=>w
   expect(s.episode(id).text).toBe('Before\n[REDACTED]');
 }));
 
-test('new record fields and file evidence cannot bypass credential filtering',()=>withStore((s,dir)=>{
-  const credential='ghp_'+'A'.repeat(36);
+test.each(['ghp_'+'A'.repeat(36),'123456789:'+'A'.repeat(35)])('new record fields and file evidence cannot bypass credential filtering (%#)',credential=>withStore((s,dir)=>{
   const episode=s.capture('source','user','Use the local credential manager.');
   const change={id:'credential',kind:'fact',status:'active',text:credential,expectedVersion:0,source:{episode,quote:'Use the local credential manager.'}};
   expect(()=>s.commit('unsafe',[change],'Do not persist the credential.')).toThrow('SECRET_PATTERN');

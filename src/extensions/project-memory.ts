@@ -364,13 +364,13 @@ export default function install(pi: ExtensionAPI, options: {agentDir?: string} =
       const command = event.input?.command;
       if (typeof command !== 'string') return;
       if (typeof code === 'number' && code !== 0) get(ctx).recordWork(run, { command: { text: command, exitCode: code } });
-      else if (!event.isError && code === undefined && !event.details?.timedOut && !event.details?.async && checkCommand(command))
+      else if (!event.isError && (code === undefined || code === 0) && !event.details?.timedOut && !event.details?.async && checkCommand(command))
         get(ctx).recordWork(run, { check: command });
       return;
     }
     if (!writes.has(event.toolName)) return;
     const paths = [...mutationPaths(event.input, event.toolName !== 'write'), ...(typeof event.details?.path === 'string' ? [event.details.path] : [])];
-    for (const path of new Set(paths.map(p => relative(ctx.cwd, resolve(ctx.cwd, p)).replaceAll('\\', '/'))))
+    for (const path of new Set(paths.filter(p => !p.includes('://')).map(p => relative(ctx.cwd, resolve(ctx.cwd, p)).replaceAll('\\', '/'))))
       if (!path.startsWith('..') && !path.toLowerCase().startsWith('.memory/runtime/')) get(ctx).recordWork(run, { file: path });
   }
   function workJournal(s: MemoryStore): string {
@@ -381,18 +381,26 @@ export default function install(pi: ExtensionAPI, options: {agentDir?: string} =
     if (!log) return '';
     const parts: string[] = [];
     if (log.todo) parts.push(`todo ${log.todo.phase ? `"${log.todo.phase}" ` : ''}${log.todo.done}/${log.todo.total} done${log.todo.current ? `, in progress: ${log.todo.current}` : ''}.`);
-    if (log.files.length) parts.push('Files changed: ' + log.files.slice(-8).join(', ') + (log.files.length > 8 ? ` (+${log.files.length - 8} more)` : '') + '.');
-    if (log.commands.length) parts.push('Failed commands: ' + log.commands.map(c => `\`${c.text}\` exit ${c.exitCode}`).join('; ') + '.');
-    if (log.checks?.length) parts.push('Passed checks: ' + log.checks.map(c => {
+    // Keep the latest failure ahead of file lists; never cut a command or its exit code.
+    for (const c of log.commands.toReversed()) parts.push(`Failed commands: \`${c.text}\` exit ${c.exitCode}.`);
+    for (const c of (log.checks ?? []).toReversed()) {
       const changed = s.changedSinceCheck(log, c);
-      return `\`${c.text}\` (${changed.length ? `changed since: ${changed.slice(0, 4).join(', ')}${changed.length > 4 ? ` (+${changed.length - 4} more)` : ''}; rerun before relying on it` : 'files unchanged since'})`;
-    }).join('; ') + '.');
+      parts.push(`Passed checks: \`${c.text}\` (${changed.length ? `changed since: ${changed.slice(0, 4).join(', ')}${changed.length > 4 ? ` (+${changed.length - 4} more)` : ''}; rerun before relying on it` : 'files unchanged since'}).`);
+    }
+    if (log.files.length) parts.push('Files changed: ' + log.files.slice(-8).join(', ') + (log.files.length > 8 ? ` (+${log.files.length - 8} more)` : '') + '.');
     if (!parts.length) return '';
     const head = log === latest
       ? (latest.run === run ? 'WORK JOURNAL of this run before compaction' : 'WORK JOURNAL of the run before compaction')
         + ', recorded by code from tool calls; the summary may be older than these results. '
       : 'AUTOMATIC WORK JOURNAL of the previous run, recorded by code from tool calls because no checkpoint was saved after it. ';
-    return (head + 'Navigation, not evidence: check the current files before relying on it. ' + parts.join(' ')).slice(0, 900) + '\n';
+    const omitted = ' [work journal entries omitted]';
+    let text = head + 'Navigation, not evidence: check the current files before relying on it.';
+    let truncated = false;
+    for (const part of parts) {
+      if (text.length + part.length + 1 <= 900 - omitted.length) text += ' ' + part;
+      else truncated = true;
+    }
+    return text + (truncated ? omitted : '') + '\n';
   }
   // КУРАТОР. Минус «модель забыла сохранить — ничего не подстрахует» закрывается побочным ходом той
   // же модели сессии (идея review/flush pi-hermes-memory, но без второй модели и фоновой очереди).
@@ -639,14 +647,17 @@ export default function install(pi: ExtensionAPI, options: {agentDir?: string} =
       let nearNotice = '';
       if (!subagent && cfg.reminders && !commitsPaused(ctx) && !toolHidden()) try {
         const estimate = await compactionEstimate(ctx);
-        // Запас 10% порога: столько обычно занимает один-два хода с чтением файлов.
-        if (estimate && estimate.used >= estimate.trigger * 0.9 && !nearCompaction) nearCompaction = { run, saved: false };
-        if (estimate && nearCompaction?.run === run && !nearCompaction.saved) {
-          const window = ctx.getContextUsage().contextWindow;
-          nearNotice = `CONTEXT_NEARLY_FULL: about ${Math.round(estimate.used / window * 100)}% of the context window is used; `
-            + `automatic compaction is expected near ${Math.round(estimate.trigger / window * 100)}% (an estimate). After it this conversation is only a summary. `
-            + 'If durable decisions, facts or task state from this work are not saved yet, save them now in one project_memory commit; nothing else is required.\n';
-          traceOnce(s, ctx, 'near-compaction', `${estimate.used}/${Math.round(estimate.trigger)}`);
+        // The first post-compaction callback can still report old usage. A latched warning
+        // must also meet the threshold now, not merely have met it earlier in this run.
+        if (estimate && !compacted && estimate.used >= estimate.trigger * 0.9) {
+          if (!nearCompaction) nearCompaction = { run, saved: false };
+          if (nearCompaction.run === run && !nearCompaction.saved) {
+            const window = ctx.getContextUsage().contextWindow;
+            nearNotice = `CONTEXT_NEARLY_FULL: about ${Math.round(estimate.used / window * 100)}% of the context window is used; `
+              + `automatic compaction is expected near ${Math.round(estimate.trigger / window * 100)}% (an estimate). After it this conversation is only a summary. `
+              + 'If durable decisions, facts or task state from this work are not saved yet, save them now in one project_memory commit; nothing else is required.\n';
+            traceOnce(s, ctx, 'near-compaction', `${estimate.used}/${Math.round(estimate.trigger)}`);
+          }
         }
       } catch (e) { notify(ctx, 'COMPACTION_ESTIMATE_ERROR: ' + String(e)); }
       const status = `${error || 'Memory ready'}${commitsPaused(ctx) ? ' — COMMITS_PAUSED: do not call commit; user must /huimem resume.' : ''}\n${upgrade}${empty}${journal}${nearNotice}${compactNotice}`;

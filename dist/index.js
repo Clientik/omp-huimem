@@ -204,7 +204,7 @@ function writeSettings(root, next) {
 }
 
 // src/memory/version.ts
-var PLUGIN_VERSION = "0.9.2";
+var PLUGIN_VERSION = "0.9.3";
 var UPGRADE_NOTES = {
   "0.6.4": "project memory can be switched off per project; publishing .memory/RECORDS.md is part of saving and not a reason to skip commit; durable facts must not stay only in hand-written .memory documents, and those documents are not re-verified with scripts",
   "0.6.5": "an empty registry is now stated in this block instead of looking like a failed search",
@@ -224,7 +224,8 @@ var UPGRADE_NOTES = {
   "0.8.7": "when OMP does not expose the project_memory tool in a session, this block says PROJECT_MEMORY_TOOL_UNAVAILABLE instead of inviting a commit: do not look for it through eval or xd://, tell the user once and report durable facts in your answer",
   "0.9.0": "this block now comes before the user request: act on the request, the block is context. AUTOMATIC WORK JOURNAL lines are navigation recorded by code when no checkpoint was saved; check files before relying on them. CONTEXT_NEARLY_FULL asks for one commit of unsaved durable work before compaction. Records named auto:<slug> are proposed by the memory curator from user quotes checked by code; treat them as proposals, confirm or correct the same ID when the user does",
   "0.9.1": 'AUTOMATIC WORK JOURNAL also lists passed checks: "files unchanged since" or "changed since \u2026; rerun before relying on it"; right after compaction the journal of that run is shown even with a checkpoint. When a check failed and then passed, the curator may propose one procedure (auto:<slug>, proposed) quoting your own reply; it turns STALE when the checked files change. Related rows carry relation; a STALE match brings the current version of its changed basis. A task may carry when={paths:[globs]}: the first read or edit of a matching file starts with MEMORY_INTENTION_DUE \u2014 do it, then save a one-off task as done or keep a standing rule open. Among equal matches the question type decides: how \u2014 procedure, why \u2014 decision, what next \u2014 task',
-  "0.9.2": 'a checkpoint line may end with [changed since this checkpoint: files; recheck claims about them]: its "checked" or "tests pass" no longer covers those files. Put what you just did in summary: a task created already done goes into the summary, not the registry; records sent without summary are saved without a checkpoint; resending the same content is reported as unchanged, not a conflict. The user can switch automation parts off (/huimem auto), so some notes may be absent'
+  "0.9.2": 'a checkpoint line may end with [changed since this checkpoint: files; recheck claims about them]: its "checked" or "tests pass" no longer covers those files. Put what you just did in summary: a task created already done goes into the summary, not the registry; records sent without summary are saved without a checkpoint; resending the same content is reported as unchanged, not a conflict. The user can switch automation parts off (/huimem auto), so some notes may be absent',
+  "0.9.3": "work journal entries stay whole within the existing limit: current task and newest failures precede file lists; omissions are marked. Virtual devices are not project files; bash exit code 0 supersedes a failure. Compaction reminders require current high usage and skip the first post-compaction context. Upgrade notices show at most the three newest releases with older omissions named. New captures redact Telegram bot tokens; older history is not rewritten"
 };
 function compareVersions(a, b) {
   const parts = (v) => v.split(".").map((n) => Number.parseInt(n, 10) || 0);
@@ -247,7 +248,9 @@ function upgradeLine(from, to = PLUGIN_VERSION) {
   const notes = upgradeNotes(from, to);
   if (!notes.length)
     return "";
-  return `PLUGIN_UPGRADED ${from ?? "unknown"} -> ${to}: ${notes.join(" | ")}. ` + `Earlier turns in this conversation were produced under the previous rules; the rules in this block are the current ones.
+  const recent = notes.slice(-UNKNOWN_SPAN);
+  const omitted = notes.length - recent.length;
+  return `PLUGIN_UPGRADED ${from ?? "unknown"} -> ${to}: ${recent.join(" | ")}. ` + (omitted ? `[${omitted} earlier upgrade notes omitted; see README release notes.] ` : "") + `Earlier turns in this conversation were produced under the previous rules; the rules in this block are the current ones.
 `;
 }
 
@@ -427,7 +430,7 @@ function gitBranch(root) {
     return null;
   }
 }
-var scrub = (s) => s.replace(/-----BEGIN ((?:RSA |EC |DSA |OPENSSH |ENCRYPTED )?PRIVATE KEY)-----[\s\S]*?(?:-----END \1-----|$)/g, "[REDACTED]").replace(/\b(?:sk-[A-Za-z0-9_-]{16,}|Bearer\s+[A-Za-z0-9._-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{40,}|xox[baprs]-[A-Za-z0-9_-]{20,}|xapp-[A-Za-z0-9_-]{20,}|(?:AKIA|ASIA)[A-Z0-9]{16})\b/g, "[REDACTED]").replace(/(\b[a-z][a-z0-9+.-]*:\/\/[^\s/:@]+:)[^\s/@]+@/gi, "$1[REDACTED]@").replace(/((?:api[_-]?key|password|secret|token)\s*[:=]\s*)["']?[^\s"',;]+/gi, "$1[REDACTED]");
+var scrub = (s) => s.replace(/-----BEGIN ((?:RSA |EC |DSA |OPENSSH |ENCRYPTED )?PRIVATE KEY)-----[\s\S]*?(?:-----END \1-----|$)/g, "[REDACTED]").replace(/\b(?:sk-[A-Za-z0-9_-]{16,}|Bearer\s+[A-Za-z0-9._-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{40,}|xox[baprs]-[A-Za-z0-9_-]{20,}|xapp-[A-Za-z0-9_-]{20,}|(?:AKIA|ASIA)[A-Z0-9]{16})\b/g, "[REDACTED]").replace(/(?<![A-Za-z0-9_-])(?:bot)?\d{6,16}:[A-Za-z0-9_-]{35}(?![A-Za-z0-9_-])/g, "[REDACTED]").replace(/(\b[a-z][a-z0-9+.-]*:\/\/[^\s/:@]+:)[^\s/@]+@/gi, "$1[REDACTED]@").replace(/((?:api[_-]?key|password|secret|token)\s*[:=]\s*)["']?[^\s"',;]+/gi, "$1[REDACTED]");
 var normalizedRecordText = (text) => text.trim().replace(/\s+/g, " ").toLocaleLowerCase();
 function sameContent(stored, next) {
   const key = (c) => JSON.stringify([
@@ -4842,14 +4845,14 @@ function install(pi, options = {}) {
         return;
       if (typeof code === "number" && code !== 0)
         get(ctx).recordWork(run, { command: { text: command, exitCode: code } });
-      else if (!event.isError && code === undefined && !event.details?.timedOut && !event.details?.async && checkCommand(command))
+      else if (!event.isError && (code === undefined || code === 0) && !event.details?.timedOut && !event.details?.async && checkCommand(command))
         get(ctx).recordWork(run, { check: command });
       return;
     }
     if (!writes.has(event.toolName))
       return;
     const paths = [...mutationPaths(event.input, event.toolName !== "write"), ...typeof event.details?.path === "string" ? [event.details.path] : []];
-    for (const path of new Set(paths.map((p) => relative6(ctx.cwd, resolve13(ctx.cwd, p)).replaceAll("\\", "/"))))
+    for (const path of new Set(paths.filter((p) => !p.includes("://")).map((p) => relative6(ctx.cwd, resolve13(ctx.cwd, p)).replaceAll("\\", "/"))))
       if (!path.startsWith("..") && !path.toLowerCase().startsWith(".memory/runtime/"))
         get(ctx).recordWork(run, { file: path });
   }
@@ -4861,19 +4864,27 @@ function install(pi, options = {}) {
     const parts = [];
     if (log.todo)
       parts.push(`todo ${log.todo.phase ? `"${log.todo.phase}" ` : ""}${log.todo.done}/${log.todo.total} done${log.todo.current ? `, in progress: ${log.todo.current}` : ""}.`);
+    for (const c of log.commands.toReversed())
+      parts.push(`Failed commands: \`${c.text}\` exit ${c.exitCode}.`);
+    for (const c of (log.checks ?? []).toReversed()) {
+      const changed = s.changedSinceCheck(log, c);
+      parts.push(`Passed checks: \`${c.text}\` (${changed.length ? `changed since: ${changed.slice(0, 4).join(", ")}${changed.length > 4 ? ` (+${changed.length - 4} more)` : ""}; rerun before relying on it` : "files unchanged since"}).`);
+    }
     if (log.files.length)
       parts.push("Files changed: " + log.files.slice(-8).join(", ") + (log.files.length > 8 ? ` (+${log.files.length - 8} more)` : "") + ".");
-    if (log.commands.length)
-      parts.push("Failed commands: " + log.commands.map((c) => `\`${c.text}\` exit ${c.exitCode}`).join("; ") + ".");
-    if (log.checks?.length)
-      parts.push("Passed checks: " + log.checks.map((c) => {
-        const changed = s.changedSinceCheck(log, c);
-        return `\`${c.text}\` (${changed.length ? `changed since: ${changed.slice(0, 4).join(", ")}${changed.length > 4 ? ` (+${changed.length - 4} more)` : ""}; rerun before relying on it` : "files unchanged since"})`;
-      }).join("; ") + ".");
     if (!parts.length)
       return "";
     const head = log === latest ? (latest.run === run ? "WORK JOURNAL of this run before compaction" : "WORK JOURNAL of the run before compaction") + ", recorded by code from tool calls; the summary may be older than these results. " : "AUTOMATIC WORK JOURNAL of the previous run, recorded by code from tool calls because no checkpoint was saved after it. ";
-    return (head + "Navigation, not evidence: check the current files before relying on it. " + parts.join(" ")).slice(0, 900) + `
+    const omitted = " [work journal entries omitted]";
+    let text = head + "Navigation, not evidence: check the current files before relying on it.";
+    let truncated = false;
+    for (const part of parts) {
+      if (text.length + part.length + 1 <= 900 - omitted.length)
+        text += " " + part;
+      else
+        truncated = true;
+    }
+    return text + (truncated ? omitted : "") + `
 `;
   }
   const CURATOR_PROMPT = [
@@ -5164,13 +5175,15 @@ function install(pi, options = {}) {
       if (!subagent && cfg.reminders && !commitsPaused(ctx) && !toolHidden())
         try {
           const estimate = await compactionEstimate(ctx);
-          if (estimate && estimate.used >= estimate.trigger * 0.9 && !nearCompaction)
-            nearCompaction = { run, saved: false };
-          if (estimate && nearCompaction?.run === run && !nearCompaction.saved) {
-            const window = ctx.getContextUsage().contextWindow;
-            nearNotice = `CONTEXT_NEARLY_FULL: about ${Math.round(estimate.used / window * 100)}% of the context window is used; automatic compaction is expected near ${Math.round(estimate.trigger / window * 100)}% (an estimate). After it this conversation is only a summary. If durable decisions, facts or task state from this work are not saved yet, save them now in one project_memory commit; nothing else is required.
+          if (estimate && !compacted && estimate.used >= estimate.trigger * 0.9) {
+            if (!nearCompaction)
+              nearCompaction = { run, saved: false };
+            if (nearCompaction.run === run && !nearCompaction.saved) {
+              const window = ctx.getContextUsage().contextWindow;
+              nearNotice = `CONTEXT_NEARLY_FULL: about ${Math.round(estimate.used / window * 100)}% of the context window is used; automatic compaction is expected near ${Math.round(estimate.trigger / window * 100)}% (an estimate). After it this conversation is only a summary. If durable decisions, facts or task state from this work are not saved yet, save them now in one project_memory commit; nothing else is required.
 `;
-            traceOnce(s, ctx, "near-compaction", `${estimate.used}/${Math.round(estimate.trigger)}`);
+              traceOnce(s, ctx, "near-compaction", `${estimate.used}/${Math.round(estimate.trigger)}`);
+            }
           }
         } catch (e) {
           notify(ctx, "COMPACTION_ESTIMATE_ERROR: " + String(e));

@@ -76,6 +76,7 @@ export function gitBranch(root: string): string | null {
 export const scrub = (s: string) => s
   .replace(/-----BEGIN ((?:RSA |EC |DSA |OPENSSH |ENCRYPTED )?PRIVATE KEY)-----[\s\S]*?(?:-----END \1-----|$)/g, '[REDACTED]')
   .replace(/\b(?:sk-[A-Za-z0-9_-]{16,}|Bearer\s+[A-Za-z0-9._-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{40,}|xox[baprs]-[A-Za-z0-9_-]{20,}|xapp-[A-Za-z0-9_-]{20,}|(?:AKIA|ASIA)[A-Z0-9]{16})\b/g, '[REDACTED]')
+  .replace(/(?<![A-Za-z0-9_-])(?:bot)?\d{6,16}:[A-Za-z0-9_-]{35}(?![A-Za-z0-9_-])/g, '[REDACTED]')
   .replace(/(\b[a-z][a-z0-9+.-]*:\/\/[^\s/:@]+:)[^\s/@]+@/gi, '$1[REDACTED]@')
   .replace(/((?:api[_-]?key|password|secret|token)\s*[:=]\s*)["']?[^\s"',;]+/gi, '$1[REDACTED]');
 // One comparison key for "the same statement": trimmed, whitespace-collapsed, case-folded text.

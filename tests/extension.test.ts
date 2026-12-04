@@ -67,16 +67,23 @@ test('after an upgrade the block states once what changed, then stops repeating 
   const f=fixture(); try {
     // База уже существует и помечена прежней сборкой: именно это состояние даёт обновление.
     const old=new MemoryStore(f.dir);
-    try { old.db.query("INSERT OR REPLACE INTO meta VALUES ('plugin','0.6.3')").run(); } finally { old.close(); }
+    try {
+      const episode=old.capture('old','user','Kafka carries movement events.');
+      old.commit('old',[{id:'movement-events',kind:'fact',status:'active',text:'Kafka carries movement events.',
+        expectedVersion:0,source:{episode,quote:'Kafka carries movement events.'}}],'old',{checkpoint:false});
+      old.db.query("INSERT OR REPLACE INTO meta VALUES ('plugin','0.6.3')").run();
+    } finally { old.close(); }
     const block=async()=>{
-      await f.handlers.before_agent_start({prompt:'Продолжаем работу'},f.ctx);
-      const event=await f.handlers.context({messages:[{role:'user',content:'Продолжаем работу'}]},f.ctx);
+      await f.handlers.before_agent_start({prompt:'Продолжаем работу Kafka'},f.ctx);
+      const event=await f.handlers.context({messages:[{role:'user',content:'Продолжаем работу Kafka'}]},f.ctx);
       return event?.messages?.find((m:any)=>m.customType==='project-memory-context')?.content as string;
     };
     const first=await block();
     expect(first).toContain('PLUGIN_UPGRADED 0.6.3 -> '+PLUGIN_VERSION);
-    // Сводка стоит в обязательной части блока, рядом с состоянием, а не после выдержек.
-    expect(first.indexOf('PLUGIN_UPGRADED')).toBeLessThan(first.indexOf('SOURCE ORDER'));
+    // Upgrade metadata must not displace current rules or the evidence this request needs.
+    const records=first.split('\n').filter(line=>line.startsWith('{')).map(line=>JSON.parse(line));
+    expect(records.find(r=>r.id==='movement-events')?.source.quote).toBe('Kafka carries movement events.');
+    expect(first).not.toContain('MEMORY_BUDGET_EXHAUSTED');
     // Второй ход — тишина: один раз сказано, дальше это шум на каждом ходу.
     expect(await block()).not.toContain('PLUGIN_UPGRADED');
     const s=new MemoryStore(f.dir);
@@ -235,10 +242,40 @@ test('the next run sees an automatic work journal until the agent saves a checkp
     expect(await memoryBlock(f,'Ещё')).not.toContain('AUTOMATIC WORK JOURNAL');
   } finally { f.clean(); }
 });
+test('resume preserves the latest failure when long file and task entries fill the journal',async()=>{
+  const f=fixture(); try {
+    writeFileSync(join(f.dir,'.memory/settings.json'),JSON.stringify({curator:'off'}));
+    await memoryBlock(f,'Работаем над перемещением');
+    const text=[{type:'text',text:'ok'}];
+    for(let i=0;i<12;i++)
+      await f.handlers.tool_result({toolName:'edit',input:{path:`src/${i}-${'movement'.repeat(16)}.ts`},isError:false,content:text},f.ctx);
+    await f.handlers.tool_result({toolName:'todo',isError:false,content:text,details:{phases:[{name:'Движение',
+      tasks:[{content:'Восстановить согласованный поворот',status:'in_progress'}]}]}},f.ctx);
+    for(let i=0;i<4;i++)
+      await f.handlers.tool_result({toolName:'bash',input:{command:`dotnet test --filter Case${i}`},isError:true,content:text,details:{exitCode:i+1}},f.ctx);
+    const next=await memoryBlock(f,'Продолжай');
+    expect(next).toContain('`dotnet test --filter Case3` exit 4');
+    expect(next).toContain('in progress: Восстановить согласованный поворот');
+    expect(next).toContain('journal entries omitted');
+  } finally { f.clean(); }
+});
+test('virtual tool devices never become modified project files in the recovery journal',async()=>{
+  const f=fixture(); try {
+    writeFileSync(join(f.dir,'.memory/settings.json'),JSON.stringify({curator:'off'}));
+    await memoryBlock(f,'Проверяем файл');
+    for(const path of ['xd://lsp','agent://worker','out://progress.md','src/movement.ts'])
+      await f.handlers.tool_result({toolName:'write',input:{path},isError:false,content:[]},f.ctx);
+    const next=await memoryBlock(f,'Продолжай');
+    expect(next).toContain('Files changed: src/movement.ts.');
+    expect(next).not.toContain('xd:/');
+    expect(next).not.toContain('agent:/');
+    expect(next).not.toContain('out:/');
+  } finally { f.clean(); }
+});
 // Идея MemTrace (arXiv 2610.04838): после смены контекста старый провал принимают за нерешённый, а
 // старую успешную проверку — за действующую, хотя код уже менялся. Журнал различает «было проверено»
 // и «остаётся проверенным» по хешам файлов этого запуска; это навигация, не доказательство.
-test('a passing check supersedes its failure and says whether its files changed since',async()=>{
+test.each([undefined,0])('a passing check with exit code %s supersedes its failure and tracks changed files',async(exitCode)=>{
   const f=fixture(); try {
     writeFileSync(join(f.dir,'.memory/settings.json'),JSON.stringify({curator:'off'}));
     mkdirSync(join(f.dir,'src'),{recursive:true});
@@ -249,7 +286,7 @@ test('a passing check supersedes its failure and says whether its files changed 
     await f.handlers.tool_result({toolName:'bash',input:{command:'bun test'},isError:true,content:text,details:{exitCode:1}},f.ctx);
     writeFileSync(join(f.dir,'src/a.ts'),'export const a = 2;\n');
     await f.handlers.tool_result({toolName:'edit',input:{path:'src/a.ts'},isError:false,content:text,details:{path:'src/a.ts'}},f.ctx);
-    await f.handlers.tool_result({toolName:'bash',input:{command:'bun test'},isError:false,content:text,details:{}},f.ctx);
+    await f.handlers.tool_result({toolName:'bash',input:{command:'bun test'},isError:false,content:text,details:{exitCode}},f.ctx);
     // Чтение и запуск в фоне — не проверки: первое ничего не проверяет, у второго ещё нет итога.
     await f.handlers.tool_result({toolName:'bash',input:{command:'cat tests/a.test.ts'},isError:false,content:text,details:{}},f.ctx);
     await f.handlers.tool_result({toolName:'bash',input:{command:'bun run build'},isError:false,content:text,
@@ -362,8 +399,9 @@ test('a task created already done goes into the summary, and records without a s
 // Минус «сохранение только после сжатия». HISTORY_COMPACTED говорит о сжатии, когда ход
 // разговора уже пересказан. Здесь — до него: один раз за цикл сжатия, пока агент не сохранил.
 // Порог расширению недоступен, он оценивается по .omp/config.yml проекта и профиля.
-test('a run close to compaction is told once to save before history becomes a summary',async()=>{
+test.each(['session_before_compact','auto_compaction_start'])('compaction reminders follow current usage across %s',async(event)=>{
   const f=fixture(); try {
+    writeFileSync(join(f.dir,'.memory/settings.json'),JSON.stringify({curator:'off'}));
     mkdirSync(join(f.dir,'.omp'),{recursive:true});
     writeFileSync(join(f.dir,'.omp/config.yml'),'compaction:\n  thresholdPercent: 55\n');
     let tokens=30_000;
@@ -373,12 +411,23 @@ test('a run close to compaction is told once to save before history becomes a su
     const near=await f.handlers.context({messages:[]},f.ctx);
     expect(JSON.stringify(near)).toContain('CONTEXT_NEARLY_FULL');
     expect(JSON.stringify(near)).toContain('55%');
+    tokens=10_000;
+    expect(JSON.stringify(await f.handlers.context({messages:[]},f.ctx))).not.toContain('CONTEXT_NEARLY_FULL');
+    tokens=50_000;
     await f.tools.project_memory.execute('id',{op:'commit',changes:[],summary:'Сохранил перед сжатием'},null,null,f.ctx);
     expect(JSON.stringify(await f.handlers.context({messages:[]},f.ctx))).not.toContain('CONTEXT_NEARLY_FULL');
     // Тот же цикл сжатия — повторно не говорится, даже в новом запросе.
     expect(await memoryBlock(f,'Дальше')).not.toContain('CONTEXT_NEARLY_FULL');
-    await f.handlers.session_before_compact({},f.ctx);
-    expect(await memoryBlock(f,'После сжатия')).toContain('CONTEXT_NEARLY_FULL');
+    await f.handlers[event]({},f.ctx);
+    // The host can still report pre-compaction usage on the first context callback.
+    const compacted=await memoryBlock(f,'После сжатия');
+    expect(compacted).toContain('HISTORY_COMPACTED');
+    expect(compacted).not.toContain('CONTEXT_NEARLY_FULL');
+    tokens=10_000;
+    expect(JSON.stringify(await f.handlers.context({messages:[]},f.ctx))).not.toContain('CONTEXT_NEARLY_FULL');
+    expect(await memoryBlock(f,'Дальше после сжатия')).not.toContain('CONTEXT_NEARLY_FULL');
+    tokens=50_000;
+    expect(JSON.stringify(await f.handlers.context({messages:[]},f.ctx))).toContain('CONTEXT_NEARLY_FULL');
   } finally { f.clean(); }
 });
 
