@@ -41,6 +41,62 @@ test('an answer to an interactive question is stored as a user message and can c
   } finally { f.clean(); }
 });
 
+test('form answers retain their question across restart without aliasing identical answers',async()=>{
+  const f=fixture();try {
+    await f.handlers.before_agent_start({prompt:'Уточни версии'},f.ctx);
+    const answer='{"upgrade":"now"}', content=[{type:'text',text:answer}];
+    const forms=['<form><label><input name="upgrade" value="now">Godot RC3</label></form>',
+      '<form><label><input name="upgrade" value="now">SDK 10</label></form>'];
+    const ids:string[]=[];
+    for(const html of forms) {
+      const result=await f.handlers.tool_result({toolName:'ask',input:{html},content,isError:false},f.ctx);
+      ids.push(result.content[0].text.match(/episode=([0-9a-f-]+)/)[1]);
+      expect(result.content.slice(1)).toEqual(content);
+    }
+    expect(ids[0]).not.toBe(ids[1]);
+    await f.handlers.session_shutdown({},f.ctx);
+    await f.handlers.before_agent_start({prompt:'Сохрани ответы'},f.ctx);
+    for(let i=0;i<ids.length;i++) {
+      const result=await f.tools.project_memory.execute('save',{op:'commit',summary:'Выбор',changes:[{
+        id:'choice-'+i,kind:'decision',status:'accepted',expectedVersion:0,text:'Выбран вариант now',
+        rationale:answer,source:{origin:'episode',episode:ids[i],quote:answer}}]},null,null,f.ctx);
+      expect(result.isError).not.toBe(true);
+      const s=new MemoryStore(f.dir);try {
+        const source=s.current('choice-'+i)!.source;
+        expect(s.episode(source.episode!).text).toBe(answer);
+        expect(s.episode(source.answers!).role).toBe('assistant');
+        expect(s.episode(source.answers!).text).toBe(forms[i]);
+      }finally{s.close();}
+    }
+    const copied=await f.tools.project_memory.execute('copy',{op:'commit',scope:'session',summary:'Выбор',changes:[{
+      id:'session-choice',kind:'decision',status:'accepted',expectedVersion:0,text:'Выбран вариант now',
+      rationale:answer,source:{origin:'episode',episode:ids[0],quote:answer}}]},null,null,f.ctx);
+    expect(copied.isError).not.toBe(true);
+    const recalled=await f.tools.project_memory.execute('read',{op:'recall',scope:'session',id:'session-choice'},null,null,f.ctx);
+    const original=await f.tools.project_memory.execute('form',{op:'episodes',scope:'session',id:recalled.details.source.answers},null,null,f.ctx);
+    expect(original.details.text).toBe(forms[0]);
+  }finally{f.clean();}
+});
+
+test('a curator batch suppresses exact text duplicates without merging different facts',async()=>{
+  const f=fixture();try {
+    f.ctx.runEphemeralTurn=async()=>({replyText:JSON.stringify([
+      {id:'one',kind:'fact',text:'Палитра охра',quote:'палитра охра'},
+      {id:'two',kind:'fact',text:' ПАЛИТРА   охра ',quote:'используем охру'},
+      {id:'three',kind:'fact',text:'Контуры чёрные',quote:'контуры чёрные'},
+    ])});
+    await memoryBlock(f,'палитра охра; используем охру; контуры чёрные');
+    await f.handlers.tool_result({toolName:'write',input:{path:'a.txt'},content:[{type:'text',text:'ok'}],isError:false},f.ctx);
+    const done=noticeOf(f,'curator');
+    await f.handlers.session_stop({},f.ctx);await done;
+    const s=new MemoryStore(f.dir);try {
+      expect(s.current('auto:one')?.status).toBe('proposed');
+      expect(s.current('auto:two')).toBeNull();
+      expect(s.current('auto:three')?.text).toBe('Контуры чёрные');
+    }finally{s.close();}
+  }finally{f.clean();}
+});
+
 // ЗАМЕРЕНО в живом проекте HUICAD 2026-10-14: модель за две сессии не сделала ни одного commit,
 // написала .memory руками и проверяла файлы скриптами. Пометка приходит ровно в этот момент.
 test('a hand edit of a memory document is allowed but answered with a pointer to commit',async()=>{

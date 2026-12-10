@@ -217,6 +217,24 @@ describe('one source-to-knowledge learning lifecycle',()=>{
     } finally {await f.clean();}
   });
 
+  test('a repeated learn returns while busy without waiting or replacing the offered packet',async()=>{
+    const f=fixture();let running:Promise<void>|undefined;
+    try {
+      f.store.capture('old','user','Keep the storage choice.');
+      running=f.commands.huimem.handler('learn',f.ctx);await f.turn.promise;
+      await f.handlers.agent_start({},f.ctx);
+      f.ctx.waitForIdle=()=>{throw new Error('busy command must not wait');};
+      await f.commands.huimem.handler('learn',f.ctx);
+      expect(f.messages.filter(m=>m.customType==='huimem-learn')).toHaveLength(1);
+      expect(JSON.stringify(f.messages)).not.toContain('CURATION_BUSY');
+      expect(JSON.stringify(f.messages)).not.toContain('Error:');
+      const saved=await f.ok({op:'learn',action:'complete',outcome:'nothing-durable',summary:'Reviewed without durable additions.',records:[]});
+      expect(saved.receipt.sources).toHaveLength(1);
+      delete f.ctx.waitForIdle;
+      await f.handlers.agent_end({},f.ctx);await running;
+    }finally{await f.clean();await running;}
+  });
+
   // ЗАМЕРЕНО 2026-10-25 на ai1/qwen38-flash-next (0.8.3, раунд 3): в намеренном разборе модель
   // вызвала op=learn без action, получила status и сообщила «complete … succeeded»; пакет остался
   // неподтверждённым. Status внутри разбора говорит это прямо и не подтверждает ничего сам.

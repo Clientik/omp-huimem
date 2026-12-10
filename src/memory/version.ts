@@ -6,7 +6,7 @@
 // прошлом ходу, и компакция могла перенести их в свою сводку. Без явной сводки изменений
 // модель продолжает работать по старым правилам, не зная, что они другие.
 // Соответствие package.json проверяет scripts/check-package.ts.
-export const PLUGIN_VERSION = '0.9.3';
+export const PLUGIN_VERSION = '0.9.4';
 
 // Одна строка на версию: только то, что меняет ПОВЕДЕНИЕ модели, уже видевшей прежний блок.
 // Не журнал изменений для человека — его место в README. Длина важна: строка попадает в блок.
@@ -31,6 +31,7 @@ export const UPGRADE_NOTES: Record<string, string> = {
   '0.9.1': 'AUTOMATIC WORK JOURNAL also lists passed checks: "files unchanged since" or "changed since …; rerun before relying on it"; right after compaction the journal of that run is shown even with a checkpoint. When a check failed and then passed, the curator may propose one procedure (auto:<slug>, proposed) quoting your own reply; it turns STALE when the checked files change. Related rows carry relation; a STALE match brings the current version of its changed basis. A task may carry when={paths:[globs]}: the first read or edit of a matching file starts with MEMORY_INTENTION_DUE — do it, then save a one-off task as done or keep a standing rule open. Among equal matches the question type decides: how — procedure, why — decision, what next — task',
   '0.9.2': 'a checkpoint line may end with [changed since this checkpoint: files; recheck claims about them]: its "checked" or "tests pass" no longer covers those files. Put what you just did in summary: a task created already done goes into the summary, not the registry; records sent without summary are saved without a checkpoint; resending the same content is reported as unchanged, not a conflict. The user can switch automation parts off (/huimem auto), so some notes may be absent',
   '0.9.3': 'work journal entries stay whole within the existing limit: current task and newest failures precede file lists; omissions are marked. Virtual devices are not project files; bash exit code 0 supersedes a failure. Compaction reminders require current high usage and skip the first post-compaction context. Upgrade notices show at most the three newest releases with older omissions named. New captures redact Telegram bot tokens; older history is not rewritten',
+  '0.9.4': 'ask answers retain the original form as assistant evidence and bind source.answers automatically; option labels are not user quotes. Existing records and schema 2 are preserved. A readable-registry conflict still protects the foreign file: the human can run /huimem sync --recover to archive it and publish the local registry, without importing Markdown as evidence. Repeated learn commands do not start a second review',
 };
 
 // Сравнение версий по числовым частям: 0.6.10 новее 0.6.9, строковое сравнение этого не даёт.

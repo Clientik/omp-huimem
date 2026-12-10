@@ -9,22 +9,22 @@ import { basename, dirname as dirname3, resolve as resolve13, relative as relati
 // src/memory/core.ts
 import { Database as Database2 } from "bun:sqlite";
 import { createHash as createHash2, randomUUID as randomUUID2 } from "crypto";
-import { mkdirSync, readFileSync as readFileSync3, realpathSync as realpathSync2, statSync } from "fs";
+import { mkdirSync as mkdirSync2, readFileSync as readFileSync3, realpathSync as realpathSync2, statSync } from "fs";
 import { resolve as resolve4, relative as relative2, isAbsolute as isAbsolute2 } from "path";
 
 // src/memory/projection.ts
 import { createHash, randomUUID } from "crypto";
-import { closeSync, fsyncSync, lstatSync, openSync, readFileSync, realpathSync, renameSync, unlinkSync, writeFileSync } from "fs";
+import { closeSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, unlinkSync, writeFileSync } from "fs";
 import { isAbsolute, relative, resolve } from "path";
 var RECORDS_PATH = ".memory/RECORDS.md";
 var hash = (s) => createHash("sha256").update(s).digest("hex");
 var quote = (s) => s.split(`
 `).map((line) => "> " + line).join(`
 `);
-function stageProjection(db) {
+function stageProjection(db, includeEmpty = false) {
   const rows = db.query(`SELECT v.data,v.version,v.time FROM versions v JOIN
     (SELECT id,MAX(version) version FROM versions GROUP BY id) n ON v.id=n.id AND v.version=n.version ORDER BY v.id`).all();
-  if (!rows.length)
+  if (!rows.length && !includeEmpty)
     return;
   const parts = [`# Memory registry
 
@@ -47,7 +47,7 @@ ${quote(c.source.quote)}
 ` + (c.rationale ? `Recorded rationale (verify against source):
 ${quote(c.rationale)}
 
-` : "") + `Source: ${JSON.stringify(c.source.path ? { path: c.source.path, hash: c.source.hash } : { episode: c.source.episode })}
+` : "") + `Source: ${JSON.stringify(c.source.path ? { path: c.source.path, hash: c.source.hash } : { episode: c.source.episode, ...c.source.answers ? { answers: c.source.answers } : {} })}
 ` + (c.links?.length ? `Related records: ${c.links.join(", ")}
 ` : "") + (c.dependsOn?.length ? `Depends on: ${c.dependsOn.map((d) => d.path ?? `${d.id} v${d.version}`).join(", ")}
 ` : "") + (c.when?.paths?.length ? `Due when touched: ${c.when.paths.join(", ")}
@@ -82,7 +82,7 @@ function status(row, root) {
     if (current === hash(row.body))
       return { state: "synced", path: RECORDS_PATH };
     if (current !== null && current !== row.last_hash)
-      return { state: "conflict", path: RECORDS_PATH, error: "RECORDS.md was edited outside huimem. Preserve it elsewhere, then run /huimem sync. Nothing will be overwritten." };
+      return { state: "conflict", path: RECORDS_PATH, error: "RECORDS.md was edited outside huimem. Preserve it elsewhere, then run /huimem sync, or explicitly run /huimem sync --recover to archive it first. Nothing will be overwritten automatically." };
     return { state: "pending", path: RECORDS_PATH };
   } catch (e) {
     return { state: "pending", path: RECORDS_PATH, error: String(e) };
@@ -135,6 +135,50 @@ function syncProjection(db, root) {
     }).immediate();
   } catch (e) {
     return { state: "pending", path: RECORDS_PATH, error: String(e) };
+  }
+}
+function recoverProjection(db, root) {
+  let backup;
+  try {
+    return db.transaction(() => {
+      const path = filePath(root);
+      let row = db.query("SELECT body,last_hash FROM projection WHERE id=1").get();
+      if (!row && readHash(path) !== null) {
+        stageProjection(db, true);
+        row = db.query("SELECT body,last_hash FROM projection WHERE id=1").get();
+      }
+      const observed = status(row, root);
+      if (!row || observed.error && observed.state !== "conflict")
+        return observed;
+      if (observed.state !== "conflict")
+        return syncProjection(db, root);
+      const original = readFileSync(path), digest = hash(original.toString("utf8"));
+      const archive = resolve(path, "../archive");
+      try {
+        mkdirSync(archive, { mode: 448 });
+      } catch (error) {
+        if (!(error instanceof Error && ("code" in error) && error.code === "EEXIST"))
+          throw error;
+      }
+      const stat = lstatSync(archive);
+      if (!stat.isDirectory() || stat.isSymbolicLink())
+        throw new Error("PROJECTION_PATH: archive must be an unlinked directory");
+      const name = `RECORDS-${Date.now()}-${randomUUID()}.md`, destination = resolve(archive, name);
+      const fd = openSync(destination, "wx", 384);
+      try {
+        writeFileSync(fd, original);
+        fsyncSync(fd);
+      } finally {
+        closeSync(fd);
+      }
+      backup = ".memory/archive/" + name;
+      if (readHash(path) !== digest || !readFileSync(path).equals(original))
+        throw new Error("PROJECTION_CONFLICT: file changed during backup; original backup retained, review before retrying");
+      db.query("UPDATE projection SET last_hash=? WHERE id=1").run(digest);
+      return { ...syncProjection(db, root), backup };
+    }).immediate();
+  } catch (error) {
+    return { state: "pending", path: RECORDS_PATH, error: String(error), ...backup ? { backup } : {} };
   }
 }
 
@@ -204,7 +248,7 @@ function writeSettings(root, next) {
 }
 
 // src/memory/version.ts
-var PLUGIN_VERSION = "0.9.3";
+var PLUGIN_VERSION = "0.9.4";
 var UPGRADE_NOTES = {
   "0.6.4": "project memory can be switched off per project; publishing .memory/RECORDS.md is part of saving and not a reason to skip commit; durable facts must not stay only in hand-written .memory documents, and those documents are not re-verified with scripts",
   "0.6.5": "an empty registry is now stated in this block instead of looking like a failed search",
@@ -225,7 +269,8 @@ var UPGRADE_NOTES = {
   "0.9.0": "this block now comes before the user request: act on the request, the block is context. AUTOMATIC WORK JOURNAL lines are navigation recorded by code when no checkpoint was saved; check files before relying on them. CONTEXT_NEARLY_FULL asks for one commit of unsaved durable work before compaction. Records named auto:<slug> are proposed by the memory curator from user quotes checked by code; treat them as proposals, confirm or correct the same ID when the user does",
   "0.9.1": 'AUTOMATIC WORK JOURNAL also lists passed checks: "files unchanged since" or "changed since \u2026; rerun before relying on it"; right after compaction the journal of that run is shown even with a checkpoint. When a check failed and then passed, the curator may propose one procedure (auto:<slug>, proposed) quoting your own reply; it turns STALE when the checked files change. Related rows carry relation; a STALE match brings the current version of its changed basis. A task may carry when={paths:[globs]}: the first read or edit of a matching file starts with MEMORY_INTENTION_DUE \u2014 do it, then save a one-off task as done or keep a standing rule open. Among equal matches the question type decides: how \u2014 procedure, why \u2014 decision, what next \u2014 task',
   "0.9.2": 'a checkpoint line may end with [changed since this checkpoint: files; recheck claims about them]: its "checked" or "tests pass" no longer covers those files. Put what you just did in summary: a task created already done goes into the summary, not the registry; records sent without summary are saved without a checkpoint; resending the same content is reported as unchanged, not a conflict. The user can switch automation parts off (/huimem auto), so some notes may be absent',
-  "0.9.3": "work journal entries stay whole within the existing limit: current task and newest failures precede file lists; omissions are marked. Virtual devices are not project files; bash exit code 0 supersedes a failure. Compaction reminders require current high usage and skip the first post-compaction context. Upgrade notices show at most the three newest releases with older omissions named. New captures redact Telegram bot tokens; older history is not rewritten"
+  "0.9.3": "work journal entries stay whole within the existing limit: current task and newest failures precede file lists; omissions are marked. Virtual devices are not project files; bash exit code 0 supersedes a failure. Compaction reminders require current high usage and skip the first post-compaction context. Upgrade notices show at most the three newest releases with older omissions named. New captures redact Telegram bot tokens; older history is not rewritten",
+  "0.9.4": "ask answers retain the original form as assistant evidence and bind source.answers automatically; option labels are not user quotes. Existing records and schema 2 are preserved. A readable-registry conflict still protects the foreign file: the human can run /huimem sync --recover to archive it and publish the local registry, without importing Markdown as evidence. Repeated learn commands do not start a second review"
 };
 function compareVersions(a, b) {
   const parts = (v) => v.split(".").map((n) => Number.parseInt(n, 10) || 0);
@@ -396,8 +441,8 @@ var hash2 = (text) => createHash2("sha256").update(text).digest("hex");
 var wordPattern = /[\p{L}\p{N}]+(?:\+\+|#)?/gu;
 var words = (s) => s.toLocaleLowerCase().match(wordPattern) ?? [];
 var exactTerm = (term) => /^[\p{L}\p{N}]{1,2}$|\p{N}|\+\+$|#$/u.test(term);
-function wordMatchesTerm(term, word) {
-  return exactTerm(term) ? word === term : word.startsWith(term);
+function wordMatchesTerm(term, word, exact = exactTerm(term)) {
+  return exact ? word === term : word.startsWith(term);
 }
 var termsFrom = (tokens) => [...new Set(tokens.filter((t) => !/^\p{L}$/u.test(t)).map((t) => exactTerm(t) ? t : t.slice(0, Math.max(3, t.length - (t.length >= 5 ? 2 : 1)))))];
 var queryTerms = (query) => termsFrom(words(query));
@@ -408,12 +453,15 @@ var QUESTION_KINDS = [
   [/(?<!\p{L})(\u0434\u0430\u043B\u044C\u0448\u0435|\u0441\u043B\u0435\u0434\u0443\u044E\u0449\p{L}*|\u043E\u0441\u0442\u0430\u043B\u043E\u0441\u044C|\u0441\u0442\u0430\u0442\u0443\u0441|next|todo|remaining|status)(?!\p{L})/iu, ["task", "question"]]
 ];
 var questionKinds = (query) => new Set(QUESTION_KINDS.flatMap(([cue, kinds]) => cue.test(query) ? kinds : []));
-function admittedMatch(term, word, automatic) {
-  return wordMatchesTerm(term, word) && (!automatic || exactTerm(term) || word.length - term.length <= 2);
+function admittedMatch(term, word, automatic, exact) {
+  return wordMatchesTerm(term, word, exact) && (!automatic || exact || word.length - term.length <= 2);
 }
 var termScore = (terms, text) => {
   const own = words(text);
-  return terms.reduce((n, t) => n + (own.some((w) => wordMatchesTerm(t, w)) ? 1 : 0), 0);
+  return terms.reduce((n, t) => {
+    const exact = exactTerm(t);
+    return n + (own.some((w) => wordMatchesTerm(t, w, exact)) ? 1 : 0);
+  }, 0);
 };
 function splitsSurrogate(text, at) {
   const before = text.charCodeAt(at - 1), after = text.charCodeAt(at);
@@ -490,7 +538,7 @@ function safePath(root, path) {
 function sourceText(root, path) {
   const full = safePath(root, path);
   const rel = relative2(realpathSync2(root), full).replaceAll("\\", "/").toLowerCase();
-  if (rel === ".memory/records.md" || rel.startsWith(".memory/wiki/") || rel.startsWith(".memory/runtime/"))
+  if (rel === ".memory/records.md" || rel.startsWith(".memory/wiki/") || rel.startsWith(".memory/runtime/") || rel.startsWith(".memory/archive/records-") && rel.endsWith(".md"))
     throw new Error("SOURCE_DERIVED: generated memory and runtime are not independent evidence; use the original episode or file");
   if (statSync(full).size > 1024 * 1024)
     throw new Error("SOURCE: file exceeds 1 MiB");
@@ -546,9 +594,9 @@ class MemoryStore {
       }
       return;
     }
-    mkdirSync(resolve4(this.storageRoot, ".memory"), { recursive: true });
+    mkdirSync2(resolve4(this.storageRoot, ".memory"), { recursive: true });
     safePath(this.storageRoot, ".memory");
-    mkdirSync(resolve4(this.storageRoot, ".memory/runtime"), { recursive: true });
+    mkdirSync2(resolve4(this.storageRoot, ".memory/runtime"), { recursive: true });
     safePath(this.storageRoot, ".memory/runtime");
     const dbPath = resolve4(this.storageRoot, ".memory/runtime/state.sqlite");
     try {
@@ -876,15 +924,17 @@ class MemoryStore {
     this.mutate("metadata", () => this.db.query("INSERT OR REPLACE INTO health VALUES (1,?)").run(new Date().toISOString()));
   }
   static DEDUP_WINDOW_MS = 5 * 60 * 1000;
-  capture(session, role, text) {
+  capture(session, role, text, options = {}) {
     if (!["user", "assistant"].includes(role))
       throw new Error("SOURCE_ROLE");
     const now = new Date;
     const scrubbed = scrub(text);
     const since = new Date(now.getTime() - MemoryStore.DEDUP_WINDOW_MS).toISOString();
-    const same = this.db.query("SELECT id FROM episodes WHERE role=? AND time>=? AND text=? ORDER BY time DESC LIMIT 1").get(role, since, scrubbed);
-    if (same)
-      return same.id;
+    if (options.deduplicate !== false) {
+      const same = this.db.query("SELECT id FROM episodes WHERE role=? AND time>=? AND text=? ORDER BY time DESC LIMIT 1").get(role, since, scrubbed);
+      if (same)
+        return same.id;
+    }
     const id = randomUUID2();
     this.mutate("episodes", () => this.db.query("INSERT INTO episodes VALUES (?,?,?,?,?)").run(id, session, role, scrubbed, now.toISOString()));
     return id;
@@ -1574,6 +1624,8 @@ class MemoryStore {
     const rows = this.snapshotRecords();
     const queryWords = words(query).filter((t) => !options.automatic || !AUTO_STOP.has(t));
     const terms = options.automatic ? termsFrom(queryWords) : queryTerms(query);
+    const exactTerms = terms.map(exactTerm), automatic = options.automatic === true;
+    const matchesField = (tokens) => terms.some((term, i) => tokens.some((word) => admittedMatch(term, word, automatic, exactTerms[i])));
     const exactWords = [...new Set(queryWords.filter((t) => !/^\p{L}$/u.test(t)))];
     const requiredSet = new Set(required);
     const latest = new Map(rows.map((row) => [row.id, { version: row.version, data: row.data }]));
@@ -1583,13 +1635,13 @@ class MemoryStore {
       const staleBecause = this.staleness(c, authority, (id) => latest.get(id) ?? null, undefined, fileHashes);
       const stale = staleBecause.length > 0;
       const own = row.own;
-      const matches = terms.map((term) => own.some((word) => admittedMatch(term, word, options.automatic === true)));
+      const matches = terms.map((term, i) => own.some((word) => admittedMatch(term, word, automatic, exactTerms[i])));
       const score = matches.reduce((n, matched) => n + Number(matched), 0);
       const exactScore = exactWords.reduce((n, word) => n + (own.includes(word) ? 1 : 0), 0);
       const matchBasis = score > 0 ? [
-        ...terms.some((t) => row.recordWords.some((w) => admittedMatch(t, w, options.automatic === true))) ? ["match:record"] : [],
-        ...terms.some((t) => row.quoteWords.some((w) => admittedMatch(t, w, options.automatic === true))) ? ["match:quote"] : [],
-        ...terms.some((t) => row.pathWords.some((w) => admittedMatch(t, w, options.automatic === true))) ? ["match:path"] : []
+        ...matchesField(row.recordWords) ? ["match:record"] : [],
+        ...matchesField(row.quoteWords) ? ["match:quote"] : [],
+        ...matchesField(row.pathWords) ? ["match:path"] : []
       ] : [];
       const pinned = !options.automatic && c.status === "accepted" || ["doing", "blocked", "todo", "open"].includes(c.status);
       const tier = requiredSet.has(c.id) ? 0 : score > 0 ? 1 : ["doing", "blocked", "open"].includes(c.status) ? 2 : c.status === "todo" ? 3 : 5;
@@ -2070,7 +2122,7 @@ import { existsSync as existsSync3, readFileSync as readFileSync7 } from "fs";
 import { resolve as resolve10 } from "path";
 
 // src/memory/adr-audit.ts
-import { closeSync as closeSync2, fsyncSync as fsyncSync2, lstatSync as lstatSync3, mkdirSync as mkdirSync2, readFileSync as readFileSync4, writeFileSync as writeFileSync3, openSync as openSync2, renameSync as renameSync2, unlinkSync as unlinkSync2 } from "fs";
+import { closeSync as closeSync2, fsyncSync as fsyncSync2, lstatSync as lstatSync3, mkdirSync as mkdirSync3, readFileSync as readFileSync4, writeFileSync as writeFileSync3, openSync as openSync2, renameSync as renameSync2, unlinkSync as unlinkSync2 } from "fs";
 import { dirname, resolve as resolve6 } from "path";
 import { createHash as createHash3, randomUUID as randomUUID3 } from "crypto";
 class EvidenceError extends Error {
@@ -2162,7 +2214,7 @@ function backupDirectory(root, relative4) {
     } catch (e) {
       if (e.code !== "ENOENT")
         throw e;
-      mkdirSync2(path);
+      mkdirSync3(path);
     }
     safePath(root, current);
   }
@@ -2251,7 +2303,7 @@ function apply(root, records, date, stamp, readEpisode) {
 }
 
 // src/memory/starter.ts
-import { appendFileSync, existsSync, lstatSync as lstatSync4, mkdirSync as mkdirSync3, readFileSync as readFileSync5, writeFileSync as writeFileSync4 } from "fs";
+import { appendFileSync, existsSync, lstatSync as lstatSync4, mkdirSync as mkdirSync4, readFileSync as readFileSync5, writeFileSync as writeFileSync4 } from "fs";
 import { homedir } from "os";
 import { dirname as dirname2, parse, resolve as resolve7 } from "path";
 
@@ -2559,7 +2611,7 @@ function initProject(root) {
       if (existsSync(resolve7(base, dir)))
         safePath(base, dir);
       else
-        mkdirSync3(resolve7(base, dir));
+        mkdirSync4(resolve7(base, dir));
     }
     try {
       writeFileSync4(full, text, { flag: "wx" });
@@ -3113,6 +3165,7 @@ var HELP = [
   "  /huimem exclude <path>  stop counting it",
   "  /huimem reset        restore the default limits",
   "  /huimem sync         retry publishing .memory/RECORDS.md from saved records",
+  "  /huimem sync --recover   archive a conflicting snapshot, then publish the local registry (no import)",
   "  /huimem index [rebuild]   inspect or rebuild only the derived local search index",
   "  /huimem context      inspect the latest memory block prepared for OMP",
   "  /huimem doctor       diagnose memory, sources and task-file drift without repairs",
@@ -3284,10 +3337,14 @@ Recent memory events (newest first):
       }
     }
     if (verb === "sync") {
+      if (value && value !== "--recover")
+        return say("Usage: /huimem sync [--recover]");
       try {
-        const result = deps.store(ctx).sync();
+        const store = deps.store(ctx);
+        const result = value === "--recover" ? recoverProjection(store.db, ctx.cwd) : store.sync();
         return say(`Readable registry: ${result.state}
-${result.path}` + (result.error ? `
+${result.path}` + (result.backup ? `
+Preserved original: ` + result.backup : "") + (result.error ? `
 ` + result.error : ""));
       } catch (e) {
         return say("Sync failed: " + String(e));
@@ -3790,7 +3847,7 @@ Usage: /huimem ${verb} <id>`);
 
 // src/memory/scopes.ts
 import { createHash as createHash5, randomUUID as randomUUID4 } from "crypto";
-import { chmodSync as chmodSync2, closeSync as closeSync3, existsSync as existsSync4, fsyncSync as fsyncSync3, lstatSync as lstatSync6, mkdirSync as mkdirSync4, openSync as openSync3, readFileSync as readFileSync8, renameSync as renameSync3, unlinkSync as unlinkSync3, writeFileSync as writeFileSync5 } from "fs";
+import { chmodSync as chmodSync2, closeSync as closeSync3, existsSync as existsSync4, fsyncSync as fsyncSync3, lstatSync as lstatSync6, mkdirSync as mkdirSync5, openSync as openSync3, readFileSync as readFileSync8, renameSync as renameSync3, unlinkSync as unlinkSync3, writeFileSync as writeFileSync5 } from "fs";
 import { join, parse as parse2, relative as relative4, resolve as resolve11, sep } from "path";
 function memoryScope(value) {
   if (value === undefined || value === "project")
@@ -3827,7 +3884,7 @@ function sessionRoot(projectRoot, sessionId) {
 }
 function privateScopeDirectory(path) {
   const full = guardScopePath(path);
-  mkdirSync4(full, { recursive: true, mode: 448 });
+  mkdirSync5(full, { recursive: true, mode: 448 });
   chmodSync2(full, 448);
   return full;
 }
@@ -3891,7 +3948,7 @@ function copyEpisodeEvidence(target, source, id) {
 
 // src/memory/wiki.ts
 import { createHash as createHash6, randomUUID as randomUUID5 } from "crypto";
-import { closeSync as closeSync4, fsyncSync as fsyncSync4, linkSync, lstatSync as lstatSync7, mkdirSync as mkdirSync5, openSync as openSync4, opendirSync, readFileSync as readFileSync9, realpathSync as realpathSync4, renameSync as renameSync4, unlinkSync as unlinkSync4, writeFileSync as writeFileSync6 } from "fs";
+import { closeSync as closeSync4, fsyncSync as fsyncSync4, linkSync, lstatSync as lstatSync7, mkdirSync as mkdirSync6, openSync as openSync4, opendirSync, readFileSync as readFileSync9, realpathSync as realpathSync4, renameSync as renameSync4, unlinkSync as unlinkSync4, writeFileSync as writeFileSync6 } from "fs";
 import { isAbsolute as isAbsolute4, relative as relative5, resolve as resolve12 } from "path";
 import { spawn } from "child_process";
 var DIRECTORY = ".memory/wiki";
@@ -3962,7 +4019,7 @@ function guardedDirectory(store, create = false) {
       if (!create)
         return null;
       try {
-        mkdirSync5(path, { mode: 448 });
+        mkdirSync6(path, { mode: 448 });
       } catch (e) {
         if (e.code !== "EEXIST")
           throw e;
@@ -4584,6 +4641,7 @@ function install(pi, options = {}) {
   let policyAtStart;
   const recentSources = [];
   const answerSources = [];
+  const askQuestions = new Map;
   const scopedStores = new Map;
   const recentEvidence = new Map;
   let evidenceRoot = "";
@@ -4634,6 +4692,7 @@ function install(pi, options = {}) {
     recentEvidence.clear();
     recentSources.length = 0;
     answerSources.length = 0;
+    askQuestions.clear();
     sourceEpisode = "";
     query = "";
     run = "";
@@ -4662,9 +4721,9 @@ function install(pi, options = {}) {
     }
     return episode.id;
   }
-  function captureCurrent(ctx, role, text) {
+  function captureCurrent(ctx, role, text, deduplicate = true) {
     if (active) {
-      const s = get(ctx), id = s.capture(run || "unscoped", role, text);
+      const s = get(ctx), id = s.capture(run || "unscoped", role, text, { deduplicate });
       remember(s.episode(id));
       return id;
     }
@@ -4680,6 +4739,9 @@ function install(pi, options = {}) {
     const episode = captureCurrent(ctx, machine ? "assistant" : "user", text);
     if (!machine)
       sourceEpisode = episode;
+  }
+  function askedQuestion(ctx, episode) {
+    return askQuestions.get(episode) ?? (active ? get(ctx).db.query("SELECT value FROM meta WHERE key=?").get("ask.v1:" + episode)?.value : undefined);
   }
   async function scopeLocation(ctx, scope) {
     if (evidenceRoot && evidenceRoot !== resolve13(ctx.cwd))
@@ -4976,6 +5038,8 @@ function install(pi, options = {}) {
           }], "curator", { checkpoint: false });
           saved.push(`${item.id} (${item.kind})`);
           quotes.add(found.quote);
+          texts.add(item.kind + `
+` + normalizedRecordText(item.text));
         } catch (e) {
           skipped.push(`${item.id}:${String(e).slice(0, 80)}`);
         }
@@ -5319,12 +5383,24 @@ Do not claim memory or work was verified.`;
       if (answers.trim())
         try {
           settlePrompt(ctx);
-          const episode = captureCurrent(ctx, "user", answers);
+          const html = typeof event.input?.html === "string" ? event.input.html : "";
+          const question = html.trim() ? captureCurrent(ctx, "assistant", html, false) : undefined;
+          const episode = captureCurrent(ctx, "user", answers, !question);
+          if (question) {
+            askQuestions.set(episode, question);
+            if (askQuestions.size > 16)
+              askQuestions.delete(askQuestions.keys().next().value);
+            if (active)
+              get(ctx).db.query("INSERT OR REPLACE INTO meta(key,value) VALUES(?,?)").run("ask.v1:" + episode, question);
+            recentSources.push({ episode: question, role: "assistant" });
+            if (recentSources.length > 4)
+              recentSources.shift();
+          }
           if (!answerSources.includes(episode))
             answerSources.push(episode);
           if (answerSources.length > 4)
             answerSources.shift();
-          return { content: [{ type: "text", text: `ASK_ANSWERS_SAVED episode=${episode}: this answer is the user's own words, stored as a user message. A decision chosen here may be status="accepted" with source={origin:"episode",episode:"${episode}",quote:"<exact line of this answer>"}; copy rationale from inside that quote. Options the user did not choose are not evidence.` }, ...event.content] };
+          return { content: [{ type: "text", text: `ASK_ANSWERS_SAVED episode=${episode}: this answer is the user's own words, stored as a user message. A decision chosen here may be status="accepted" with source={origin:"episode",episode:"${episode}",quote:"<exact line of this answer>"}; ` + (question ? `The original form is assistant episode=${question}; source.answers is bound automatically. Read it to interpret option values; form labels are not user quotes. ` : "") + "copy rationale from inside that quote. Options the user did not choose are not evidence." }, ...event.content] };
         } catch (e) {
           healthFailure(ctx, e);
         }
@@ -5678,9 +5754,17 @@ INDEX: op=index action=status inspects the rebuildable local search sidecar; act
           case "commit": {
             const architecture = scope === "project" ? check(ctx) : { configured: false, ok: true, failures: [] };
             const changes = (p.changes ?? []).map((change) => {
-              const source = change.source;
+              let source = change.source;
               if (!source)
                 throw new Error("SOURCE_REQUIRED: use origin=user and exact current user quote, or origin=file with path and exact quote");
+              if (source.episode && !source.path) {
+                const question = askedQuestion(ctx, source.episode);
+                if (question) {
+                  if (source.answers && source.answers !== question)
+                    throw new Error("SOURCE: answers does not match the saved form");
+                  source = { ...source, answers: question };
+                }
+              }
               if (source.origin === "user") {
                 settlePrompt(ctx);
                 if (!sourceEpisode)
@@ -5718,7 +5802,7 @@ INDEX: op=index action=status inspects the rebuildable local search sidecar; act
                 if (source.answers)
                   copySelected(s, ctx, source.answers);
               }
-              return change;
+              return { ...change, source };
             });
             const linked = new Set([
               ...p.task ? [String(p.task)] : [],
@@ -5824,10 +5908,16 @@ INDEX: op=index action=status inspects the rebuildable local search sidecar; act
         throw new Error(deployed(ctx) ? SWITCHED_OFF : NOT_ENABLED);
       if (commitsPaused(ctx))
         throw new Error("COMMITS_PAUSED: resume before publishing a curated page");
+      if (curation) {
+        notify(ctx, "huimem learn: a review is already running. No second review was started.", "info");
+        return;
+      }
       await ctx.waitForIdle?.();
       await scopeLocation(ctx, "project");
-      if (curation)
-        throw new Error("CURATION_BUSY: wait for the current intentional curation turn");
+      if (curation) {
+        notify(ctx, "huimem learn: a review is already running. No second review was started.", "info");
+        return;
+      }
       const { id: packetID, ...packet2 } = learningNext(get(ctx));
       active = true;
       run = randomUUID6();

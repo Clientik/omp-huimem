@@ -31,8 +31,8 @@ const hash = (text: string) => createHash('sha256').update(text).digest('hex');
 const wordPattern = /[\p{L}\p{N}]+(?:\+\+|#)?/gu;
 const words = (s: string) => s.toLocaleLowerCase().match(wordPattern) ?? [];
 const exactTerm = (term: string) => /^[\p{L}\p{N}]{1,2}$|\p{N}|\+\+$|#$/u.test(term);
-function wordMatchesTerm(term: string, word: string): boolean {
-  return exactTerm(term) ? word === term : word.startsWith(term);
+function wordMatchesTerm(term: string, word: string, exact=exactTerm(term)): boolean {
+  return exact ? word === term : word.startsWith(term);
 }
 const termsFrom=(tokens:string[]):string[]=>[...new Set(tokens.filter(t=>!/^\p{L}$/u.test(t))
   .map(t=>exactTerm(t)?t:t.slice(0,Math.max(3,t.length-(t.length>=5?2:1)))))];
@@ -51,12 +51,15 @@ const QUESTION_KINDS: [RegExp, string[]][] = [
   [/(?<!\p{L})(дальше|следующ\p{L}*|осталось|статус|next|todo|remaining|status)(?!\p{L})/iu, ['task', 'question']],
 ];
 const questionKinds = (query: string) => new Set(QUESTION_KINDS.flatMap(([cue, kinds]) => cue.test(query) ? kinds : []));
-function admittedMatch(term:string,word:string,automatic:boolean):boolean {
-  return wordMatchesTerm(term,word) && (!automatic || exactTerm(term) || word.length-term.length<=2);
+function admittedMatch(term:string,word:string,automatic:boolean,exact:boolean):boolean {
+  return wordMatchesTerm(term,word,exact) && (!automatic || exact || word.length-term.length<=2);
 }
 export const termScore = (terms: string[], text: string): number => {
   const own = words(text);
-  return terms.reduce((n, t) => n + (own.some(w => wordMatchesTerm(t, w)) ? 1 : 0), 0);
+  return terms.reduce((n, t) => {
+    const exact=exactTerm(t);
+    return n + (own.some(w => wordMatchesTerm(t,w,exact)) ? 1 : 0);
+  },0);
 };
 function splitsSurrogate(text: string, at: number): boolean {
   const before = text.charCodeAt(at - 1), after = text.charCodeAt(at);
@@ -122,7 +125,8 @@ export function safePath(root: string, path: string): string {
 function sourceText(root: string, path: string) {
   const full = safePath(root, path);
   const rel=relative(realpathSync(root),full).replaceAll('\\','/').toLowerCase();
-  if(rel==='.memory/records.md' || rel.startsWith('.memory/wiki/') || rel.startsWith('.memory/runtime/'))
+  if(rel==='.memory/records.md' || rel.startsWith('.memory/wiki/') || rel.startsWith('.memory/runtime/')
+    || (rel.startsWith('.memory/archive/records-') && rel.endsWith('.md')))
     throw new Error('SOURCE_DERIVED: generated memory and runtime are not independent evidence; use the original episode or file');
   if (statSync(full).size > 1024 * 1024) throw new Error('SOURCE: file exceeds 1 MiB');
   return readFileSync(full, 'utf8');
@@ -439,14 +443,16 @@ export class MemoryStore {
   // это неоднозначность: какой из трёх ID «то самое сообщение». Повтор того же текста той же роли
   // в пределах окна — один эпизод; «Продолжай» в разные дни остаётся разными эпизодами.
   static readonly DEDUP_WINDOW_MS = 5 * 60 * 1000;
-  capture(session: string, role: string, text: string) {
+  capture(session: string, role: string, text: string, options: {deduplicate?:boolean} = {}) {
     if (!['user', 'assistant'].includes(role)) throw new Error('SOURCE_ROLE');
     const now = new Date();
     const scrubbed = scrub(text);
     const since = new Date(now.getTime() - MemoryStore.DEDUP_WINDOW_MS).toISOString();
-    const same = this.db.query('SELECT id FROM episodes WHERE role=? AND time>=? AND text=? ORDER BY time DESC LIMIT 1')
-      .get(role, since, scrubbed) as any;
-    if (same) return same.id as string;
+    if(options.deduplicate!==false) {
+      const same=this.db.query<{id:string},[string,string,string]>('SELECT id FROM episodes WHERE role=? AND time>=? AND text=? ORDER BY time DESC LIMIT 1')
+        .get(role,since,scrubbed);
+      if(same) return same.id;
+    }
     const id = randomUUID();
     this.mutate('episodes',()=>this.db.query('INSERT INTO episodes VALUES (?,?,?,?,?)').run(id, session, role, scrubbed, now.toISOString()));
     return id;
@@ -1041,6 +1047,8 @@ export class MemoryStore {
     // текущей задачи, и задача не доходила до модели. Короткие слова теперь сравниваются целиком.
     const queryWords=words(query).filter(t=>!options.automatic || !AUTO_STOP.has(t));
     const terms=options.automatic?termsFrom(queryWords):queryTerms(query);
+    const exactTerms=terms.map(exactTerm), automatic=options.automatic===true;
+    const matchesField=(tokens:string[])=>terms.some((term,i)=>tokens.some(word=>admittedMatch(term,word,automatic,exactTerms[i])));
     const exactWords=[...new Set(queryWords.filter(t=>!/^\p{L}$/u.test(t)))];
     const requiredSet = new Set(required);
     const latest=new Map(rows.map(row=>[row.id,{version:row.version,data:row.data}]));
@@ -1050,13 +1058,13 @@ export class MemoryStore {
       const staleBecause = this.staleness(c, authority, id => latest.get(id) ?? null,undefined,fileHashes);
       const stale = staleBecause.length > 0;
       const own=row.own;
-      const matches=terms.map(term=>own.some(word=>admittedMatch(term,word,options.automatic===true)));
+      const matches=terms.map((term,i)=>own.some(word=>admittedMatch(term,word,automatic,exactTerms[i])));
       const score = matches.reduce((n, matched) => n + Number(matched), 0);
       const exactScore = exactWords.reduce((n, word) => n + (own.includes(word) ? 1 : 0), 0);
       const matchBasis = score > 0 ? [
-        ...(terms.some(t=>row.recordWords.some(w=>admittedMatch(t,w,options.automatic===true))) ? ['match:record'] : []),
-        ...(terms.some(t=>row.quoteWords.some(w=>admittedMatch(t,w,options.automatic===true))) ? ['match:quote'] : []),
-        ...(terms.some(t=>row.pathWords.some(w=>admittedMatch(t,w,options.automatic===true))) ? ['match:path'] : []),
+        ...(matchesField(row.recordWords) ? ['match:record'] : []),
+        ...(matchesField(row.quoteWords) ? ['match:quote'] : []),
+        ...(matchesField(row.pathWords) ? ['match:path'] : []),
       ] : [];
       // open — вопрос без ответа: он закреплён и идёт в одном ряду с текущей работой, иначе
       // «ждём ответа пользователя» снова осталось бы только в прозе.

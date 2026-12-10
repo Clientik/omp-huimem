@@ -6,6 +6,7 @@ import { initProject } from '../memory/starter';
 import { diagnoseMemory, formatDoctor } from '../memory/doctor';
 import { PLUGIN_VERSION, upgradeNotes } from '../memory/version';
 import { learningStatus } from '../memory/learning';
+import { recoverProjection } from '../memory/projection';
 
 // Два способа управления поверх одного ядра run(): экран настроек в интерактивном терминале
 // и подкоманды для RPC, -p и скриптов. Сигнатуры диалогов сверены 2026-09-14 с исходником
@@ -78,6 +79,7 @@ const HELP = [
   '  /huimem exclude <path>  stop counting it',
   '  /huimem reset        restore the default limits',
   '  /huimem sync         retry publishing .memory/RECORDS.md from saved records',
+  '  /huimem sync --recover   archive a conflicting snapshot, then publish the local registry (no import)',
   '  /huimem index [rebuild]   inspect or rebuild only the derived local search index',
   '  /huimem context      inspect the latest memory block prepared for OMP',
   '  /huimem doctor       diagnose memory, sources and task-file drift without repairs',
@@ -255,9 +257,11 @@ export function registerSettingsCommand(pi: any, deps: CommandDeps) {
       } catch(e) { return say('Context trace unavailable: '+String(e)); }
     }
     if (verb === 'sync') {
+      if(value && value!=='--recover') return say('Usage: /huimem sync [--recover]');
       try {
-        const result=deps.store(ctx).sync();
-        return say(`Readable registry: ${result.state}\n${result.path}` + (result.error ? '\n'+result.error : ''));
+        const store=deps.store(ctx);
+        const result=value==='--recover' ? recoverProjection(store.db,ctx.cwd) : store.sync();
+        return say(`Readable registry: ${result.state}\n${result.path}` + (result.backup ? '\nPreserved original: '+result.backup : '') + (result.error ? '\n'+result.error : ''));
       } catch(e) { return say('Sync failed: '+String(e)); }
     }
 

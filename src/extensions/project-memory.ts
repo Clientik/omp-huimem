@@ -150,6 +150,7 @@ export default function install(pi: ExtensionAPI, options: {agentDir?: string} =
   // Ответы пользователя на интерактивный вопрос: отдельно от своих сообщений, потому что
   // роль у них другая и принятое решение может опираться только на них. См. хук tool_result.
   const answerSources: string[] = [];
+  const askQuestions = new Map<string,string>();
   const scopedStores = new Map<string,MemoryStore>();
   const recentEvidence = new Map<string,EpisodeEvidence>();
   let evidenceRoot = '';
@@ -191,7 +192,7 @@ export default function install(pi: ExtensionAPI, options: {agentDir?: string} =
     curation?.cancel();curation=undefined;
     store?.close(); store=undefined; root='';
     for (const scoped of scopedStores.values()) scoped.close();
-    scopedStores.clear(); recentEvidence.clear(); recentSources.length=0; answerSources.length=0;
+    scopedStores.clear(); recentEvidence.clear(); recentSources.length=0; answerSources.length=0; askQuestions.clear();
     sourceEpisode=''; query=''; run=''; generation=0; error=''; active=false; pendingPrompt=undefined; fileNotes.clear(); nearCompaction=undefined;
     policyAtStart=undefined; compacted=false; evidenceRoot=''; noted.clear();
   }
@@ -206,9 +207,9 @@ export default function install(pi: ExtensionAPI, options: {agentDir?: string} =
     }
     return episode.id;
   }
-  function captureCurrent(ctx: Parameters<typeof deployed>[0], role: string, text: string) {
+  function captureCurrent(ctx: Parameters<typeof deployed>[0], role: string, text: string, deduplicate = true) {
     if (active) {
-      const s=get(ctx),id=s.capture(run || 'unscoped',role,text);
+      const s=get(ctx),id=s.capture(run || 'unscoped',role,text,{deduplicate});
       remember(s.episode(id));
       return id;
     }
@@ -225,6 +226,11 @@ export default function install(pi: ExtensionAPI, options: {agentDir?: string} =
     const machine = !!message && (message.role !== 'user' || message.synthetic === true || message.attribution === 'agent');
     const episode = captureCurrent(ctx, machine ? 'assistant' : 'user', text);
     if (!machine) sourceEpisode = episode;
+  }
+  function askedQuestion(ctx: Parameters<typeof deployed>[0], episode: string): string | undefined {
+    return askQuestions.get(episode) ?? (active
+      ? (get(ctx).db.query('SELECT value FROM meta WHERE key=?').get('ask.v1:'+episode) as {value:string}|null)?.value
+      : undefined);
   }
   async function scopeLocation(ctx: Parameters<typeof deployed>[0], scope: MemoryScope) {
     if (evidenceRoot && evidenceRoot!==resolve(ctx.cwd)) resetScopes();
@@ -485,6 +491,7 @@ export default function install(pi: ExtensionAPI, options: {agentDir?: string} =
             source: { episode: found.id, quote: found.quote }, ...(item.kind === 'decision' ? { rationale: found.quote } : {}) }], 'curator', { checkpoint: false });
           saved.push(`${item.id} (${item.kind})`);
           quotes.add(found.quote);
+          texts.add(item.kind + '\n' + normalizedRecordText(item.text));
         } catch (e) { skipped.push(`${item.id}:${String(e).slice(0, 80)}`); }
       }
       trace(s, ctx, 'curator', JSON.stringify({ reason, offered: items.length, fix: fix?.text, saved, skipped }).slice(0, 480));
@@ -806,11 +813,21 @@ export default function install(pi: ExtensionAPI, options: {agentDir?: string} =
       const answers=textOf(event.content);
       if(answers.trim()) try {
         settlePrompt(ctx);
-        const episode=captureCurrent(ctx,'user',answers);
+        const html=typeof event.input?.html==='string' ? event.input.html : '';
+        const question=html.trim() ? captureCurrent(ctx,'assistant',html,false) : undefined;
+        const episode=captureCurrent(ctx,'user',answers,!question);
+        if(question) {
+          askQuestions.set(episode,question);
+          if(askQuestions.size>16) askQuestions.delete(askQuestions.keys().next().value!);
+          if(active) get(ctx).db.query('INSERT OR REPLACE INTO meta(key,value) VALUES(?,?)').run('ask.v1:'+episode,question);
+          recentSources.push({episode:question,role:'assistant'});
+          if(recentSources.length>4) recentSources.shift();
+        }
         if(!answerSources.includes(episode)) answerSources.push(episode);
         if(answerSources.length>4) answerSources.shift();
         return { content:[{type:'text',text:`ASK_ANSWERS_SAVED episode=${episode}: this answer is the user's own words, stored as a user message. `
           + `A decision chosen here may be status="accepted" with source={origin:"episode",episode:"${episode}",quote:"<exact line of this answer>"}; `
+          + (question ? `The original form is assistant episode=${question}; source.answers is bound automatically. Read it to interpret option values; form labels are not user quotes. ` : '')
           + 'copy rationale from inside that quote. Options the user did not choose are not evidence.'},...event.content] };
       } catch (e) { healthFailure(ctx,e); }
     }
@@ -1109,8 +1126,15 @@ export default function install(pi: ExtensionAPI, options: {agentDir?: string} =
           case 'commit': {
             const architecture = scope==='project' ? check(ctx) : {configured:false,ok:true,failures:[]};
             const changes = (p.changes ?? []).map((change: any) => {
-              const source = change.source;
+              let source = change.source;
               if (!source) throw new Error('SOURCE_REQUIRED: use origin=user and exact current user quote, or origin=file with path and exact quote');
+              if(source.episode && !source.path) {
+                const question=askedQuestion(ctx,source.episode);
+                if(question) {
+                  if(source.answers && source.answers!==question) throw new Error('SOURCE: answers does not match the saved form');
+                  source={...source,answers:question};
+                }
+              }
               if (source.origin === 'user') {
                 settlePrompt(ctx);
                 if (!sourceEpisode) throw new Error('USER_SOURCE_REQUIRED: no current user message; use an existing user episode');
@@ -1149,7 +1173,7 @@ export default function install(pi: ExtensionAPI, options: {agentDir?: string} =
                 if (source.episode) copySelected(s,ctx,source.episode);
                 if (source.answers) copySelected(s,ctx,source.answers);
               }
-              return change; // Previously saved callers may still provide explicit verified IDs/hashes.
+              return {...change,source}; // Preserve explicit IDs/hashes and any original form binding.
             });
             // ЗАМЕРЕНО 2026-11-01 на ai1/qwen38-flash-next: 6 из 9 сохранённых записей были задачами,
             // созданными сразу выполненными, — отчётом о только что сделанной работе, а повторные
@@ -1223,9 +1247,10 @@ export default function install(pi: ExtensionAPI, options: {agentDir?: string} =
       if (isSubagent(ctx)) throw new Error('MAIN_AGENT_REQUIRED: /huimem learn belongs to the main agent');
       if (!memoryOn(ctx)) throw new Error(deployed(ctx) ? SWITCHED_OFF : NOT_ENABLED);
       if (commitsPaused(ctx)) throw new Error('COMMITS_PAUSED: resume before publishing a curated page');
+      if(curation) {notify(ctx,'huimem learn: a review is already running. No second review was started.','info');return;}
       await ctx.waitForIdle?.();
       await scopeLocation(ctx,'project');
-      if (curation) throw new Error('CURATION_BUSY: wait for the current intentional curation turn');
+      if(curation) {notify(ctx,'huimem learn: a review is already running. No second review was started.','info');return;}
       // Resolve the bounded offer before spending a model turn; this read never advances coverage.
       const {id:packetID,...packet}=learningNext(get(ctx));
       // Synthetic-only turns may not emit before_agent_start. Establish a run, never a user source.

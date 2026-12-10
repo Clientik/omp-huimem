@@ -1,7 +1,7 @@
 import {test,expect} from 'bun:test';
 import {mkdtempSync,rmSync,writeFileSync} from 'node:fs';
 import {join} from 'node:path';
-import {MemoryStore,type Change} from '../src/memory/core';
+import {MemoryStore,termScore,type Change} from '../src/memory/core';
 
 function fixture(fn:(s:MemoryStore,root:string)=>void) {
   const root=mkdtempSync(join(import.meta.dir,'retrieval-test-'));
@@ -12,6 +12,17 @@ function save(s:MemoryStore,id:string,text:string,status='active',version=0) {
   const episode=s.capture('test','user',text);
   s.commit('test',[{id,kind:'fact',status,text,expectedVersion:version,source:{episode,quote:text}}],'saved');
 }
+
+test('prepared matching preserves exact technical terms and automatic suffix limits',()=>fixture(s=>{
+  expect(termScore(['go','c#','c++','48','rend'],'gopher c++ 480 renderer')).toBe(2);
+  expect(termScore(['go','c#','c++','48'],'Go C# C++ 48')).toBe(4);
+  save(s,'a','render plan');
+  save(s,'b','renderer category');
+  const explicit=s.recallDetailed('render',6000);
+  expect(explicit.candidates.filter(c=>c.reason==='selected').map(c=>c.id)).toEqual(['a','b']);
+  const automatic=s.recallDetailed('render',6000,[],s.authority(),{automatic:true});
+  expect(automatic.candidates.filter(c=>c.reason==='selected').map(c=>c.id)).toEqual(['a']);
+}));
 
 test('an oversized record does not hide a later matching record within the same budget',()=>fixture(s=>{
   save(s,'a-big','needle '+ 'x'.repeat(900));

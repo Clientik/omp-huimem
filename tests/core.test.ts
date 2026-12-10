@@ -30,6 +30,15 @@ const fact = (s: MemoryStore, text = 'Платежи: Stripe', version = 0) => {
     source: { episode, quote: text } };
 };
 
+test('form-specific capture can preserve identical answers while ordinary retries remain deduplicated',()=>withStore(s=>{
+  const first=s.capture('a','user','{"choice":"yes"}');
+  expect(s.capture('a','user','{"choice":"yes"}')).toBe(first);
+  const next=s.capture('a','user','{"choice":"yes"}',{deduplicate:false});
+  expect(next).not.toBe(first);
+  expect(s.episode(next).text).toBe('{"choice":"yes"}');
+  expect(s.episode(first).text).toBe('{"choice":"yes"}');
+}));
+
 test('file facts ignore unrelated ADR and task edits but track source and global policy',()=>withStore((s,dir)=>{
   writeFileSync(join(dir,'app.ts'),'const db="sqlite";');
   const c={id:'db',kind:'fact',status:'active',text:'Uses sqlite',expectedVersion:0,source:s.fileSource('app.ts','sqlite')};
