@@ -22,7 +22,8 @@ export type CommandDeps = {
   deployed: (ctx: any) => boolean;
   notEnabled: string;
   switchedOn: (ctx: any) => boolean;
-  setEnabled: (ctx: any, value: boolean) => void;
+  setEnabled: (ctx: any, value: boolean) => Settings;
+  takeLearnHint: (ctx: any, cfg?: Settings) => string | undefined;
   store: (ctx: any) => any;
   architecture: (ctx: any) => { configured: boolean; ok: boolean; failures: string[] };
   health: () => string;
@@ -178,10 +179,13 @@ export function registerSettingsCommand(pi: any, deps: CommandDeps) {
       if (!deps.deployed(ctx)) return say(deps.notEnabled);
       const want = verb === 'on';
       if (deps.switchedOn(ctx) === want) return say(`Memory is already ${want ? 'on' : 'off'} in this project.`);
-      deps.setEnabled(ctx, want);
-      return say(want
-        ? `Memory is ON from the next message: the block is injected again, messages are recorded and project_memory works. File: ${SETTINGS_PATH}`
-        : `Memory is OFF from the next message: no memory block, no recorded messages, no commits. Saved records and files stay untouched; /huimem on restores it. File: ${SETTINGS_PATH}`);
+      const cfg = deps.setEnabled(ctx, want);
+      if (!want) return say(`Memory is OFF from the next message: no memory block, no recorded messages, no commits. Saved records and files stay untouched; /huimem on restores it. File: ${SETTINGS_PATH}`);
+      // OMP can replace a simultaneous ui.notify with the command result. Render one reply.
+      return say([
+        `Memory is ON from the next message: the block is injected again, messages are recorded and project_memory works. File: ${SETTINGS_PATH}`,
+        deps.takeLearnHint(ctx, cfg),
+      ].filter(Boolean).join('\n'));
     }
     // Куратор — побочный ход основной модели после хода, который что-то менял и ничего не сохранил,
     // и перед сжатием истории. Включён по умолчанию; выключает его только пользователь.
@@ -266,6 +270,7 @@ export function registerSettingsCommand(pi: any, deps: CommandDeps) {
         '',
         'Next: ask the agent to use the initmem skill to map the real code.',
         'Architecture rules are not configured yet (/huimem arch); records you must never lose: /huimem require <id>.',
+        deps.takeLearnHint(ctx),
       ].filter(Boolean).join('\n'));
     }
 

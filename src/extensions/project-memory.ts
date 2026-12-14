@@ -223,16 +223,20 @@ export default function install(pi: ExtensionAPI, options: {agentDir?: string} =
   let nearCompaction: { run: string; saved: boolean } | undefined;
   // Only the human sees this. Startup must not open the database or scan the queue.
   const learnHinted = new Set<string>();
-  function suggestLearning(ctx: ExtensionContext, cfg?: Settings) {
+  function takeLearnHint(ctx: ExtensionContext, cfg?: Settings): string | undefined {
     if (!ctx.hasUI || ctx.mode !== 'tui' || learnHinted.has(ctx.cwd) || preparing || curation || error) return;
     if (!cfg) {
       if (!deployed(ctx)) return;
       cfg = readSettings(ctx.cwd);
     }
     if (!cfg.enabled || !cfg.reminders || cfg.autoLearnEvery || isSubagent(ctx) || commitsPaused(ctx) || toolHidden()) return;
-    ctx.ui.notify('LEARN_SUGGESTED: Auto learning: OFF. Messages are saved but not reviewed automatically.\n'
-      + `Enable: /huimem auto learn smart ${AUTO_LEARN.default}  |  Review backlog: /huimem learn all  |  One model turn per packet.`, 'info');
     learnHinted.add(ctx.cwd);
+    return 'LEARN_SUGGESTED: Auto learning: OFF. Messages are saved but not reviewed automatically.\n'
+      + `Enable: /huimem auto learn smart ${AUTO_LEARN.default}  |  Review backlog: /huimem learn all  |  One model turn per packet.`;
+  }
+  function suggestLearning(ctx: ExtensionContext, cfg?: Settings) {
+    const hint = takeLearnHint(ctx, cfg);
+    if (hint) ctx.ui.notify(hint, 'info');
   }
   // Порог, на котором OMP сожмёт историю. Итоговые настройки расширению недоступны, поэтому оценка
   // по .omp/config.yml проекта поверх профиля; без них — правило OMP по умолчанию: окно минус
@@ -1128,7 +1132,7 @@ export default function install(pi: ExtensionAPI, options: {agentDir?: string} =
     try {
       const s = get(ctx); s.probe();
       const arch = check(ctx);
-      // Late extension loading and /huimem init can both miss session_start.
+      // An extension loaded after session_start has not had a chance to show the hint yet.
       const auto = readSettings(ctx.cwd);
       suggestLearning(ctx, auto);
       // Не жалуемся на отсутствие чекпоинта, если ход НИЧЕГО не менял.
@@ -1510,10 +1514,11 @@ export default function install(pi: ExtensionAPI, options: {agentDir?: string} =
     deployed, notEnabled: NOT_ENABLED, switchedOn,
     setEnabled: (ctx, value) => {
       const cfg = writeSettings(ctx.cwd, { enabled: value });
-      if (!cfg.enabled || !deployed(ctx)) return resetScopes();
-      active = true;
-      suggestLearning(ctx, cfg);
+      if (!cfg.enabled) resetScopes();
+      else active = true;
+      return cfg;
     },
+    takeLearnHint,
     store: (ctx: any) => get(ctx),
     architecture: (ctx: any) => check(ctx),
     health: () => error,

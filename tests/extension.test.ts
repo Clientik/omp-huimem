@@ -653,15 +653,17 @@ test('learning hint respects project switches, reminders, automatic modes and in
     }
     expect(f.levels).toEqual([]);
     await f.commands.huimem.handler('on',f.ctx);
-    expect(f.levels.map(l=>l.message)).toEqual([expect.stringContaining('/huimem auto learn smart 5')]);
+    // OMP 19.4.11 renders the command reply over a simultaneous ui.notify.
+    expect(f.notices.at(-1)).toMatchObject({excludeFromContext:true,content:expect.stringContaining('/huimem auto learn smart 5')});
+    expect(f.levels).toEqual([]);
     const other=join(f.dir,'other');
     mkdirSync(join(other,'.memory'),{recursive:true});
     await start({...f.ctx,cwd:other});
-    expect(f.levels).toHaveLength(1);
+    expect(f.levels).toEqual([]);
     writeFileSync(join(other,'.memory/MEMORY.md'),'# Memory');
     await start({...f.ctx,cwd:other});
     await start();
-    expect(f.levels.filter(l=>l.message.includes('LEARN_SUGGESTED'))).toHaveLength(2);
+    expect(f.levels.filter(l=>l.message.includes('LEARN_SUGGESTED'))).toHaveLength(1);
   } finally { f.clean(); }
 });
 
@@ -2595,8 +2597,11 @@ test('/huimem init enables memory in a bare project without copying the starter'
     await f.commands.huimem.handler('', f.ctx);
     expect(last(f)).toContain('/huimem init');
 
+    f.ctx.mode = 'tui';
     await f.commands.huimem.handler('init', f.ctx);
     expect(last(f)).toContain('Project memory ENABLED');
+    expect(last(f)).toContain('/huimem auto learn smart 5');
+    expect(f.notices.at(-1).excludeFromContext).toBe(true);
     for (const path of ['.memory/MEMORY.md', '.memory/todo.json', '.omp/config.yml', '.omp/RULES.md', 'AGENTS.md'])
       expect(existsSync(join(f.dir, path))).toBe(true);
     expect(readFileSync(join(f.dir, '.gitignore'), 'utf8')).toContain('.memory/runtime/');
@@ -2615,6 +2620,7 @@ test('/huimem init enables memory in a bare project without copying the starter'
     await f.commands.huimem.handler('init', f.ctx);
     expect(last(f)).toContain('already enabled');
     expect(last(f)).toContain('Created: nothing');
+    expect(last(f)).not.toContain('LEARN_SUGGESTED');
     // Повторный init не трогает набор: там, где записи уже есть, это решение пользователя.
     expect(last(f)).not.toContain('Canonical set:');
     expect(JSON.parse(readFileSync(join(f.dir, '.memory/settings.json'), 'utf8')).documents).toEqual(['.memory/DESIGN.md']);
