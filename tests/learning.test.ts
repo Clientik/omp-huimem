@@ -12,18 +12,26 @@ function fixture() {
   writeFileSync(join(root,'.memory/MEMORY.md'),'# Project memory\n');
   const store=new MemoryStore(root), handlers:any={}, tools:any={}, commands:any={};
   const chain:any=new Proxy(()=>chain,{get:()=>chain}), turn=Promise.withResolvers<any>(), messages:any[]=[];
-  const ctx:any={cwd:root,hasUI:false,agent:{kind:'main'},sessionManager:{getSessionId:()=>'native-dialogue'}};
+  let delivery=Promise.withResolvers<{customType:string;content:string}>();
+  let idle=Promise.withResolvers<void>();idle.resolve();
+  const ctx:any={cwd:root,hasUI:false,agent:{kind:'main'},sessionManager:{getSessionId:()=>'native-dialogue'},waitForIdle:()=>idle.promise};
   install({zod:chain,on:(name:string,fn:any)=>handlers[name]=fn,registerTool:(tool:any)=>tools[tool.name]=tool,
     registerCommand:(name:string,command:any)=>commands[name]=command,sendMessage:(message:any,options:any)=>{
-      messages.push(message);if(options?.triggerTurn) turn.resolve(message);
+      messages.push(message);
+      if(options?.triggerTurn) {idle=Promise.withResolvers();turn.resolve(message);delivery.resolve(message);delivery=Promise.withResolvers();}
     }} as any,{agentDir:join(root,'profile')});
+  const end=handlers.agent_end;
+  handlers.agent_end=(event:{willContinue?:boolean;awaitingAsyncWork?:boolean},host:typeof ctx)=>{
+    if(!event.willContinue && !event.awaitingAsyncWork) idle.resolve();
+    return end(event,host);
+  };
   const call=(params:any,signal?:AbortSignal)=>tools.project_memory.execute('learning',params,signal,undefined,ctx);
   const ok=async(params:any)=>{
     const result=await call(params);
     if(result.isError) throw new Error(result.details.error);
     return result.details;
   };
-  return {root,store,ctx,handlers,commands,call,ok,turn,messages,
+  return {root,store,ctx,handlers,commands,call,ok,turn,messages,nextTurn:()=>delivery.promise,settle:()=>idle.resolve(),
     async clean(){await handlers.session_shutdown({},ctx);store.close();rmSync(root,{recursive:true,force:true});}};
 }
 function fact(store:MemoryStore,id:string,quote:string,expectedVersion=0) {
@@ -204,9 +212,13 @@ describe('one source-to-knowledge learning lifecycle',()=>{
       expect((await f.call({...completion,scope:'session'})).details.code).toBe('LEARN_INPUT');
       expect((await f.call({...completion,id:'learn1:1:1:'+'0'.repeat(64)})).details.code).toBe('LEARN_CONFLICT');
       const later=f.store.capture('other-writer','user','A later source must stay pending.');
+      const offered=await f.ok({op:'learn',action:'next'});
+      expect(offered.sources.map((s:{id:string})=>s.id)).toEqual([original]);
       await f.ok({op:'commit',summary:'Saved storage.',changes:[{id:'storage',kind:'fact',status:'active',expectedVersion:0,text:quote,source:{origin:'episode',episode:original,quote}}]});
       const saved=await f.ok(completion);
       expect(saved.receipt.sources.map((source:any)=>source.id)).toEqual([original]);
+      // Qwen can ask for more work before native settlement. It cannot consume the tail.
+      expect((await f.ok({op:'learn',action:'next'})).sources).toEqual([]);
       expect((await f.ok({op:'learn',action:'status'}))).toMatchObject({reviewedBatches:1,pendingSources:1});
       const before=revision(f.store);
       expect((await f.ok(completion)).unchanged).toBe(true);
@@ -223,14 +235,12 @@ describe('one source-to-knowledge learning lifecycle',()=>{
       f.store.capture('old','user','Keep the storage choice.');
       running=f.commands.huimem.handler('learn',f.ctx);await f.turn.promise;
       await f.handlers.agent_start({},f.ctx);
-      f.ctx.waitForIdle=()=>{throw new Error('busy command must not wait');};
-      await f.commands.huimem.handler('learn',f.ctx);
+      await f.commands.huimem.handler('learn',{...f.ctx,waitForIdle:()=>{throw new Error('busy command must not wait');}});
       expect(f.messages.filter(m=>m.customType==='huimem-learn')).toHaveLength(1);
       expect(JSON.stringify(f.messages)).not.toContain('CURATION_BUSY');
       expect(JSON.stringify(f.messages)).not.toContain('Error:');
       const saved=await f.ok({op:'learn',action:'complete',outcome:'nothing-durable',summary:'Reviewed without durable additions.',records:[]});
       expect(saved.receipt.sources).toHaveLength(1);
-      delete f.ctx.waitForIdle;
       await f.handlers.agent_end({},f.ctx);await running;
     }finally{await f.clean();await running;}
   });
@@ -346,6 +356,191 @@ describe('one source-to-knowledge learning lifecycle',()=>{
       expect((await f.ok({op:'learn',action:'status'})).reviewedBatches).toBe(0);
     } finally {await f.clean();}
   });
+  test('preview counts the real queue; all N bounds new receipts; report attributes only this review’s writes',async()=>{
+    const f=fixture();let running:Promise<void>|undefined;
+    const command=(arg:string)=>f.commands.huimem.handler('learn '+arg,f.ctx);
+    const output=()=>JSON.parse(f.messages.at(-1).content);
+    try {
+      const episode=fact(f.store,'existing','Use versioned records.');
+      for(let i=0;i<8;i++) f.store.capture('past','user',`Note ${i}`);
+      for(const n of ['0','-1','1.1','1 extra','abc','9007199254740992']) {
+        await command('all '+n);
+        expect(f.messages.at(-1).content).toContain('Usage:');
+      }
+      await command('preview');
+      expect(output()).toMatchObject({packets:2,pendingSources:9,characters:'Use versioned records.'.length+8*6});
+      expect(f.messages.some(m=>m.customType==='huimem-learn')).toBe(false);
+      running=command('all 1');
+      expect((await Promise.race([running,f.turn.promise]))?.customType).toBe('huimem-learn');
+      await f.handlers.agent_start({},f.ctx);
+      const change={id:'new',kind:'fact',status:'active',text:'Versioned.',expectedVersion:0,source:{origin:'episode',episode,quote:'versioned records'}};
+      await f.ok({op:'commit',changes:[change]});
+      await f.ok({op:'commit',changes:[change]});
+      const complete={op:'learn',action:'complete',outcome:'recorded',summary:'Reviewed versioning.',
+        records:[{id:'new',version:1},{id:'existing',version:1}]};
+      await f.ok(complete);await f.ok(complete);
+      await f.handlers.message_end({message:{role:'assistant',stopReason:'stop'}},f.ctx);
+      const extra=f.nextTurn();f.settle();
+      expect(await Promise.race([running,extra])).toBeUndefined();
+      expect(f.messages.filter(m=>m.customType==='huimem-settings' && !m.excludeFromContext)).toEqual([]);
+      await command('report');
+      expect(output()).toMatchObject({reviewedBatches:1,created:1,updated:0,reused:1,nothingDurableBatches:0});
+      await command('preview');
+      expect(output()).toMatchObject({packets:1,pendingSources:1,characters:6});
+      await command('status');
+      expect(output()).toMatchObject({pendingSources:1,reviewedBatches:1});
+    }finally{await f.clean();await running;}
+  });
+
+  test('learn all 10 leaves the eleventh packet untouched and resumes there on demand',async()=>{
+    const f=fixture();let running:Promise<void>|undefined;
+    try {
+      for(let i=0;i<81;i++) f.store.capture('past','user',`Greeting ${i}`);
+      running=f.commands.huimem.handler('learn all 10',f.ctx);
+      let next=f.turn.promise;
+      for(let i=0;i<10;i++) {
+        expect((await Promise.race([next,running]))?.customType).toBe('huimem-learn');
+        await f.handlers.agent_start({},f.ctx);
+        await f.ok({op:'learn',action:'complete',outcome:'nothing-durable',records:[],summary:'Greetings only.'});
+        await f.handlers.message_end({message:{role:'assistant',stopReason:'stop'}},f.ctx);
+        next=f.nextTurn();f.settle();
+      }
+      expect(await Promise.race([next,running])).toBeUndefined();
+      expect((await f.ok({op:'learn',action:'next'})).sources).toMatchObject([{text:'Greeting 80'}]);
+      await f.commands.huimem.handler('learn report',f.ctx);
+      expect(JSON.parse(f.messages.at(-1).content)).toMatchObject({reviewedBatches:10,nothingDurableBatches:10,created:0,updated:0,reused:0});
+    } finally {await f.clean();await running;}
+  });
+
+  test('reviewing the backlog cannot roll a newer user decision back to an older source',async()=>{
+    const f=fixture();let running:Promise<void>|undefined;
+    try {
+      const old='Use service A.',recent='Switch to service B.';
+      const episode=f.store.capture('old','user',old);
+      f.store.commit('new',[{id:'service',kind:'decision',status:'accepted',text:recent,expectedVersion:0,rationale:recent,
+        source:{episode:f.store.capture('new','user',recent),quote:recent}}],'B chosen');
+      running=f.commands.huimem.handler('learn all',f.ctx);
+      await f.turn.promise;await f.handlers.agent_start({},f.ctx);
+      const result=await f.call({op:'commit',changes:[{id:'service',kind:'decision',status:'accepted',text:old,expectedVersion:1,rationale:old,
+        source:{origin:'episode',episode,quote:old}}]});
+      expect(result.details.code).toBe('DECISION_CONFLICT');
+      expect(f.store.current('service')).toMatchObject({version:1,text:recent});
+    }finally{await f.clean();await running;}
+  });
+
+  // OMP 19.4.11 holds terminal agent_end until the slash command itself returns.
+  test.each([true,false])('native idle releases the command before agent_end (clean answer: %s)',async(clean)=>{
+    const f=fixture();let running:Promise<void>|undefined;
+    try {
+      for(let i=0;i<9;i++) f.store.capture('past','user',`Greeting ${i}`);
+      running=f.commands.huimem.handler('learn all',f.ctx);
+      await f.turn.promise;
+      const complete={op:'learn',action:'complete',outcome:'nothing-durable',summary:'Transient greetings only.',records:[]};
+      for(let i=0;i<(clean?2:1);i++) {
+        await f.handlers.agent_start({},f.ctx);
+        await f.handlers.message_end({message:{role:'assistant',stopReason:'toolUse'}},f.ctx);
+        await f.ok(complete);
+        if(clean) await f.handlers.message_end({message:{role:'assistant',stopReason:'stop',content:'Reviewed.'}},f.ctx);
+        const next=f.nextTurn();
+        f.settle();
+        if(clean && !i) expect((await Promise.race([next,running]))?.customType).toBe('huimem-learn');
+        else expect(await Promise.race([next,running])).toBeUndefined();
+      }
+      await f.handlers.agent_end({messages:[]},f.ctx);
+      expect((await f.ok({op:'learn'})).pendingSources).toBe(clean?0:1);
+    } finally {await f.clean();await running;}
+  });
+
+  test('learn all drains the initial prefix, including partial sources, only after each native settle',async()=>{
+    const f=fixture(), idle=Promise.withResolvers<void>(), draining=Promise.withResolvers<void>();
+    let waits=0;
+    const nativeIdle=f.ctx.waitForIdle;
+    f.ctx.waitForIdle=()=>{if(++waits===2){draining.resolve();return idle.promise;}return nativeIdle();};
+    let running:Promise<void>|undefined;
+    try {
+      const original=f.store.capture('old','user','a'.repeat(12000)+' оставшаяся часть');
+      const ids=Array.from({length:8},(_,n)=>f.store.capture('old','assistant',`Transient reply ${n}`));
+      running=f.commands.huimem.handler('learn all',f.ctx);
+      const sent=()=>f.messages.filter(m=>m.customType==='huimem-learn');
+      const first=await Promise.race([f.turn.promise,running]);
+      expect(first?.customType).toBe('huimem-learn');
+      const later=f.store.capture('another-session','user','Do not chase this moving tail.');
+      const complete={op:'learn',action:'complete',outcome:'nothing-durable',id:'',summary:'No additional durable claims.',records:[]};
+      await f.handlers.agent_start({},f.ctx);
+      const receipt=(await f.ok(complete)).receipt;
+      expect(receipt.sources).toMatchObject([{id:original,offset:0,endOffset:12000}]);
+      await f.handlers.agent_end({willContinue:true},f.ctx);
+      await f.handlers.message_end({message:{role:'assistant',stopReason:'stop',content:'Recovery prose'}},f.ctx);
+      await f.handlers.agent_end({},f.ctx);
+      await Promise.race([draining.promise,running]);
+      await f.commands.huimem.handler('learn all',f.ctx);
+      expect(sent()).toHaveLength(1);
+      const second=f.nextTurn();idle.resolve();
+      const resumed=await Promise.race([second,running]);
+      expect(resumed && resumed.content).toContain('оставшаяся часть');
+      await f.handlers.agent_start({},f.ctx);
+      expect((await f.call({...complete,id:receipt.id})).details.code).toBe('LEARN_CONFLICT');
+      const next=(await f.ok(complete)).receipt;
+      expect(next.sources[0]).toMatchObject({id:original,offset:12000});
+      expect(next.sources.slice(1).map((x:{id:string})=>x.id)).toEqual(ids.slice(0,7));
+      const third=f.nextTurn();await f.handlers.agent_end({messages:[{role:'assistant',stopReason:'stop'}]},f.ctx);
+      const last=await Promise.race([third,running]);
+      expect(last && last.content).toContain(ids[7]);
+      expect(last && last.content).not.toContain('moving tail');
+      await f.handlers.agent_start({},f.ctx);
+      expect((await f.ok(complete)).receipt.sources.map((x:{id:string})=>x.id)).toEqual(ids.slice(7));
+      await f.handlers.agent_end({},f.ctx);
+      await Promise.race([running,f.nextTurn()]);
+      expect(sent()).toHaveLength(3);
+      expect((await f.ok({op:'learn',action:'next'})).sources.map((x:{id:string})=>x.id)).toEqual([later]);
+      expect((await f.call(complete)).details.code).toBe('LEARN_INPUT');
+    } finally {idle.resolve();await f.clean();await running;}
+  });
+
+  test.each(['no receipt','failed validation','new prompt','switch','stop','pause','aborted','error'])('learn all stops on %s and a later command resumes at the first unread source',async(reason)=>{
+    const f=fixture();let running:Promise<void>|undefined;
+    try {
+      const ids=Array.from({length:9},(_,n)=>f.store.capture('past','user',`Source ${n}`));
+      const command=(args:string)=>f.commands.huimem.handler(args,f.ctx);
+      running=command('learn all');
+      expect((await Promise.race([f.turn.promise,running]))?.customType).toBe('huimem-learn');
+      await f.handlers.agent_start({},f.ctx);
+      const complete={op:'learn',action:'complete',outcome:'nothing-durable',summary:'No new information.',records:[]};
+      const acknowledged=['stop','pause','aborted','error'].includes(reason);
+      if(acknowledged) await f.ok(complete);
+      if(reason==='failed validation') expect((await f.call({...complete,summary:''})).details.code).toBe('LEARN_INPUT');
+      if(reason==='new prompt') await f.handlers.before_agent_start({prompt:'Return to work.'},f.ctx);
+      if(reason==='switch') await f.handlers.session_switch({},f.ctx);
+      if(reason==='stop') await command('learn stop');
+      if(reason==='pause') await command('pause');
+      const extra=f.nextTurn();
+      await f.handlers.agent_end({messages:[{role:'assistant',stopReason:reason==='aborted'||reason==='error'?reason:'stop'}]},f.ctx);
+      await Promise.race([running,extra]);
+      expect(f.messages.filter(m=>m.customType==='huimem-learn')).toHaveLength(1);
+      if(reason==='pause') await command('resume');
+      const resumed=f.nextTurn();
+      running=command('learn');
+      const offer=await Promise.race([resumed,running]);
+      expect(offer && offer.content).toContain(ids[acknowledged ? 8 : 0]);
+      await f.handlers.agent_start({},f.ctx);await f.handlers.agent_end({},f.ctx);await running;
+    } finally {await f.clean();await running;}
+  });
+
+  test('an empty learn all spends no turn and a session change cancels a command waiting for idle',async()=>{
+    const f=fixture(), idle=Promise.withResolvers<void>();
+    try {
+      await Promise.race([f.commands.huimem.handler('learn all',f.ctx),f.turn.promise]);
+      expect(f.messages.some(m=>m.customType==='huimem-learn')).toBe(false);
+      f.store.capture('past','user','Keep this source in the original session.');
+      f.ctx.waitForIdle=()=>idle.promise;
+      const running=f.commands.huimem.handler('learn all',f.ctx);
+      await f.handlers.session_clear({},f.ctx);idle.resolve();
+      await Promise.race([running,f.turn.promise]);
+      expect(f.messages.some(m=>m.customType==='huimem-learn')).toBe(false);
+      expect((await f.ok({op:'learn'})).pendingSources).toBe(1);
+    } finally {idle.resolve();await f.clean();}
+  });
+
   test('bounded packets drain every source exactly once and empty work cannot create false coverage',async()=>{
     const f=fixture();try {
       const ids=Array.from({length:19},(_,index)=>f.store.capture('old','user',`Transient exchange ${index}.`));

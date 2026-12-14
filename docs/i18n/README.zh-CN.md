@@ -9,7 +9,7 @@
 
 在不同会话之间保留项目知识，无需运行第二个模型。当前事实保存在可读文件中，证据和版本历史保存在本地 SQLite 中。只需一个 OMP 扩展，无需独立的记忆服务器、向量嵌入服务或单独的记忆模型；可选的整理器只是当前会话模型的一次旁路请求。
 
-> **v0.9.4。** 验证及其限制见 [VALIDATION.md](../VALIDATION.md#release-094)。暂不支持原版 Pi。这个插件帮助恢复和检查上下文，但不能消除模型幻觉。
+> **v0.10.0。** 验证及其限制见 [VALIDATION.md](../VALIDATION.md#release-0100)。暂不支持原版 Pi。这个插件帮助恢复和检查上下文，但不能消除模型幻觉。
 
 ## 适合谁？
 
@@ -22,6 +22,20 @@
 - **有上限的上下文。** 自动注入的记忆块最多为 9,000 个字符：规则、规范文件清单，以及与问题相关的记录；需要时由代理读取完整来源。
 
 ## 安装
+
+**v0.10.0：批量整理积压消息与自动学习。**
+
+- `/huimem learn all` 按启动时的队列逐包整理，每包占用主模型一轮，大队列可能消耗较多令牌。
+  没有确认就不会进入下一包。`/huimem learn stop` 在当前包后停止，Esc 中断当前轮；再次运行可续接。
+- `/huimem learn preview` 统计包数和字符数，而非令牌。`/huimem learn all 10` 最多处理十包。
+  `/huimem learn report` 汇总已确认的整理结果。`/huimem usage` 根据保留的日志统计已提供、再次读取和过时的项目记录，不代表模型实际采纳。
+- `/huimem auto learn on 5` 每完成五次交互式用户请求整理一包（1–1000，省略数字时为 5）。
+  默认关闭，独立于整理器；`auto all on` 不会启用。用 `/huimem auto learn off` 关闭，
+  `/huimem learn status` 查看进度，不调用模型。
+- `/huimem auto learn smart 5` 不把简短确认计入请求阈值，但仍保留原文。修改三个不同文件、完成一个阶段、修改后重新通过失败的检查或对话达到 6000 字符时，可提前整理一包。
+- 自动学习关闭时，终端会提示如何启用，每个进程中每个项目仅提示一次。提示不会调用模型或更改设置。`/huimem auto reminders off` 同时关闭此提示和其他保存提醒。
+- `decision/rejected` 保留用户明确否决的原话。更正使用原 ID；例外需指定 `exceptionTo` 和更窄的 `when.paths`。访问相关文件时会提示否决记录和过去先失败、修改后通过的检查，不推断故障原因。
+- 兼容严格工具模式中的空字段及 Wiki 和文件引文中的 Windows 换行，仍验证来源和哈希。
 
 **v0.9.4：保留原始表单及回答之间的 `source.answers` 关联。**
 用户可通过 `/huimem sync --recover` 先备份冲突的 `RECORDS.md`，再发布本地数据库的快照；
@@ -93,8 +107,7 @@
   `proposed`，从不标为已接受，也不写检查点。代价是每个这样的回合多一次针对已缓存对话的模型请求；
   `/huimem curator off` 可关闭。
 - **在压缩之前提醒。** 接近估算的压缩点时，记忆块在每个压缩周期内提示一次 `CONTEXT_NEARLY_FULL`，直到代理保存。
-- **待整理提示。** 未整理消息达到 30 条及以上时，每个进程只告诉用户一次可以运行 `/huimem learn`；
-  不告诉模型，也不会自动启动。
+- **待整理提示。** 旧版在积累 30 条未整理消息后才提示；从 v0.10.0 开始，启动时即可看到启用自动学习的命令。
 - **每个项目只有一套记忆。** `/huimem init` 在项目 `.omp/config.yml` 中设置 `memory.backend: 'off'`，
   已有文件也会处理：只改一行，注释和其他键保持不变。OMP 自带的 `local` 并不等于关闭：它会注入最多
   5,000 token 的摘要并在后台调用模型。全局配置由你决定。
@@ -308,7 +321,7 @@ Observational Memory 与 LLM Wiki 的取舍。不添加后台 observer/reflector
 **旧 ADR：** `/huimem adr-audit` 列出缺少「依据」部分、可迁移到约定结构的 ADR，不写入任何内容。`/huimem adr-audit apply` 将记录库中用户的原话写入依据部分，并把全部原始行保留在「解释 [?]」标题下，写入前先逐字节备份到 `.memory/adr-backup/`。只有当恰好一条已接受决策按路径明确指向该文档、其理由逐字包含在引文中，并且迁移时会再次将引文与已保存的消息核对（该消息必须存在且属于用户）时才会迁移；否则显示 `UNVERIFIED`，不写入任何内容。v0.5.0 缺少最后这项核对：如果你曾在被修改、合并或恢复过的数据库上用它执行 `apply`，请将每个迁移后的依据与原始消息逐一核对。迁移后，相关的对话决策会显示 STALE。在预先登记的 20 对 20 测试中，迁移后的文档没有出现明确的错误归因，但相对未迁移文档的可靠性提升在统计上未得到证明。
 
 ```sh
-omp plugin install github:Clientik/omp-huimem#v0.9.4
+omp plugin install github:Clientik/omp-huimem#v0.10.0
 ```
 
 > [!IMPORTANT]
@@ -329,7 +342,7 @@ omp plugin install github:Clientik/omp-huimem#v0.9.4
 **安装状态：** 已在 Windows + OMP 18.1.5 与 18.11.0 上完整验证 GitHub 安装流程——插件安装、注册并在实际会话中运行。直接加载同样可用：
 
 ```sh
-git clone --branch v0.9.4 https://github.com/Clientik/omp-huimem.git
+git clone --branch v0.10.0 https://github.com/Clientik/omp-huimem.git
 # 在工作项目中运行，使用克隆仓库的绝对路径：
 omp --extension /absolute/path/omp-huimem/dist/index.js
 ```

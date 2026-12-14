@@ -12,7 +12,9 @@ const fail=(code:string,detail:string):never=>{throw new Error(`${code}: ${detai
 type Cursor={position:number;id:string;offset:number;hash:string;complete:boolean};
 type State={schema:1;cursor:Cursor|null;reviewedBatches:number;lastPacket:string|null};
 export type LearningSource={id:string;role:'user'|'assistant';time:string;offset:number;endOffset:number;length:number;hash:string;text:string;contextBefore:string};
-export type LearningReceipt={id:string;time:string;outcome:'recorded'|'nothing-durable';summary:string;records:WikiRecordRef[];sources:Omit<LearningSource,'text'|'contextBefore'>[];inputHash:string};
+export type LearningPacket={id:string|null;sources:LearningSource[];characters:number;characterLimit:number;sourceLimit:number;coverageIsNotEvidence:true};
+type WriteCounts={created:number;updated:number;reused:number};
+export type LearningReceipt={id:string;time:string;outcome:'recorded'|'nothing-durable';summary:string;records:WikiRecordRef[];sources:Omit<LearningSource,'text'|'contextBefore'>[];inputHash:string;writes?:WriteCounts};
 export type LearningCompletion={id:string;outcome:'recorded'|'nothing-durable';summary:string;records?:WikiRecordRef[]};
 const nonnegative=(value:unknown):value is number=>typeof value==='number' && Number.isSafeInteger(value) && value>=0;
 const digestPattern=/^[a-f0-9]{64}$/;
@@ -32,7 +34,9 @@ function isSourceRef(value:unknown):value is Omit<LearningSource,'text'|'context
 function isReceipt(value:unknown):value is LearningReceipt {
   return object(value) && typeof value.id==='string' && typeof value.time==='string' && (value.outcome==='recorded' || value.outcome==='nothing-durable')
     && typeof value.summary==='string' && typeof value.inputHash==='string' && digestPattern.test(value.inputHash)
-    && Array.isArray(value.sources) && value.sources.every(isSourceRef) && Array.isArray(value.records) && value.records.every(isRef);
+    && Array.isArray(value.sources) && value.sources.every(isSourceRef) && Array.isArray(value.records) && value.records.every(isRef)
+    && (value.writes===undefined || (object(value.writes) && nonnegative(value.writes.created) && nonnegative(value.writes.updated)
+      && nonnegative(value.writes.reused) && value.writes.reused<=value.records.length));
 }
 function readState(store:MemoryStore):State {
   // Fixed SELECT over the schema-owned TEXT column; parse its JSON below before use.
@@ -61,6 +65,18 @@ function boundary(id:string) {
 function splits(text:string,at:number) {
   return at>0 && at<text.length && /[\uD800-\uDBFF]/.test(text[at-1]) && /[\uDC00-\uDFFF]/.test(text[at]);
 }
+// One set of cut rules for the real reader and the cost preview. No text copy in the preview.
+function sourceSpan(text:string,offset:number,used:number,through=Infinity) {
+  if(splits(text,offset)) fail('LEARN_STATE','source cursor splits a UTF-16 surrogate pair');
+  let contextAt=Math.max(0,offset-CONTEXT_BEFORE);
+  if(splits(text,contextAt)) contextAt--;
+  const overlap=offset-contextAt, left=MAX_CHARACTERS-used-overlap;
+  if(left<2 && text.length>offset) return;
+  let endOffset=Math.min(text.length,offset+left,through);
+  if(endOffset<offset) return;
+  if(splits(text,endOffset)) endOffset--;
+  return {contextAt,endOffset,overlap};
+}
 function packet(store:MemoryStore,through?:{position:number;offset:number}) {
   const state=readState(store), before=state.cursor;
   anchor(store,before,true);
@@ -77,15 +93,10 @@ function packet(store:MemoryStore,through?:{position:number;offset:number}) {
     for(const row of rows) {
       if(row.role!=='user' && row.role!=='assistant') fail('LEARN_STATE',`source ${row.id} has an unsupported original role`);
       const offset=before && row.position===before.position ? before.offset : 0;
-      if(splits(row.text,offset)) fail('LEARN_STATE','source cursor splits a UTF-16 surrogate pair');
-      let contextAt=Math.max(0,offset-CONTEXT_BEFORE);
-      if(splits(row.text,contextAt)) contextAt--;
-      const contextBefore=row.text.slice(contextAt,offset), left=MAX_CHARACTERS-characters-contextBefore.length;
-      if(left<2 && row.text.length>offset) break;
-      let endOffset=Math.min(row.text.length,offset+left,through?.position===row.position ? through.offset : Infinity);
-      if(endOffset<offset) break;
-      if(splits(row.text,endOffset)) endOffset--;
-      const text=row.text.slice(offset,endOffset), sourceHash=hash(row.text);
+      const span=sourceSpan(row.text,offset,characters,through?.position===row.position ? through.offset : undefined);
+      if(!span) break;
+      const {contextAt,endOffset}=span;
+      const contextBefore=row.text.slice(contextAt,offset), text=row.text.slice(offset,endOffset), sourceHash=hash(row.text);
       sources.push({id:row.id,role:row.role,time:row.time,offset,endOffset,length:row.text.length,hash:sourceHash,text,contextBefore});
       after={position:row.position,id:row.id,offset:endOffset,hash:sourceHash,complete:endOffset===row.text.length};
       characters+=contextBefore.length+text.length;
@@ -108,17 +119,106 @@ export function learningStatus(store:MemoryStore) {
   return {pendingSources:pending,partialSource:!!cursor && !cursor.complete,reviewedBatches:state.reviewedBatches,lastPacket:state.lastPacket,coverageIsNotEvidence:true as const};
 }
 export function learningNext(store:MemoryStore) {return packet(store).view;}
+
+export function learningPreview(store:MemoryStore) {
+  return store.db.transaction(()=>{
+    const {cursor}=readState(store);
+    anchor(store,cursor,true);
+    const partialSource=!!cursor && !cursor.complete;
+    let packets=0, pendingSources=0, characters=0, overlapCharacters=0, used=0, count=0;
+    const rows=store.db.prepare<{role:string;text:string},[number]>(
+      `SELECT role,text FROM episodes WHERE rowid ${partialSource?'>=':'>'} ? ORDER BY rowid`);
+    try {
+      for(const row of rows.iterate(cursor?.position ?? 0)) {
+        if(row.role!=='user' && row.role!=='assistant') fail('LEARN_STATE','source has an unsupported original role');
+        let offset=partialSource && !pendingSources ? cursor.offset : 0;
+        pendingSources++;
+        characters+=row.text.length-offset;
+        do {
+          if(count===MAX_SOURCES || used===MAX_CHARACTERS) count=used=0;
+          const span=sourceSpan(row.text,offset,used);
+          if(!span) {count=used=0;continue;}
+          if(!count) packets++;
+          count++;
+          overlapCharacters+=span.overlap;
+          used+=span.endOffset-span.contextAt;
+          offset=span.endOffset;
+          if(offset<row.text.length) count=used=0;
+        } while(offset<row.text.length);
+      }
+    } finally {rows.finalize();}
+    return {pendingSources,partialSource,packets,characters,overlapCharacters,
+      note:'One main-agent turn per packet. UTF-16 source units, repeated context counted separately. Not tokens or price.'};
+  }).deferred();
+}
+
+// Freeze only the high-water mark, never the source text or a SQLite transaction.
+// Each later offer revalidates the live cursor. Concurrent appends wait for the next command.
+export function learningQueue(store:MemoryStore) {
+  const {position}=store.db.query('SELECT COALESCE(MAX(rowid),0) AS position FROM episodes').get() as {position:number};
+  const through={position,offset:Number.MAX_SAFE_INTEGER};
+  let previous:string|null=null;
+  return () => {
+    const {state,view}=packet(store,through);
+    if(previous && state.lastPacket!==previous)
+      fail('LEARN_CONFLICT','the review prefix changed during learn all; inspect learn status before resuming');
+    previous=view.id;
+    return view;
+  };
+}
+
 export function learningRead(store:MemoryStore,id:string):LearningReceipt & {found:true;coverageIsNotEvidence:true} | {id:string;found:false} {
   boundary(id);
   // Fixed SELECT over the schema-owned TEXT column; validate the persisted JSON.
   const row=store.db.query('SELECT value FROM meta WHERE key=?').get(RECEIPT_PREFIX+id) as {value:string}|null;
   if(!row) return {id,found:false};
-  let receipt:unknown;
-  try {receipt=JSON.parse(row.value);} catch {return fail('LEARN_STATE','review receipt is damaged; preserve it for inspection');}
-  if(!isReceipt(receipt) || receipt.id!==id) return fail('LEARN_STATE','review receipt is invalid; preserve it for inspection');
-  return {...receipt,found:true,coverageIsNotEvidence:true};
+  return {...parseReceipt(row.value,id),found:true,coverageIsNotEvidence:true};
 }
-export function learningComplete(store:MemoryStore,input:LearningCompletion,signal?:AbortSignal) {
+function parseReceipt(value:string,id:string) {
+  let receipt:unknown;
+  try {receipt=JSON.parse(value);} catch {return fail('LEARN_STATE','review receipt is damaged; preserve it for inspection');}
+  if(!isReceipt(receipt) || receipt.id!==id) return fail('LEARN_STATE','review receipt is invalid; preserve it for inspection');
+  return receipt;
+}
+
+export function learningReport(store:MemoryStore) {
+  return store.db.transaction(()=>{
+    const state=readState(store);
+    anchor(store,state.cursor,true);
+    let reviewedBatches=0, recordedBatches=0, nothingDurableBatches=0, unmeasuredBatches=0;
+    let created=0,updated=0,reused=0,characters=0;
+    const rows=store.db.prepare<{key:string;value:string},[string]>('SELECT key,value FROM meta WHERE key GLOB ?');
+    try {
+      for(const row of rows.iterate(RECEIPT_PREFIX+'*')) {
+        const receipt=parseReceipt(row.value,row.key.slice(RECEIPT_PREFIX.length));
+        reviewedBatches++;
+        if(receipt.outcome==='recorded') recordedBatches++;else nothingDurableBatches++;
+        for(const ref of receipt.sources) characters+=ref.endOffset-ref.offset;
+        if(!receipt.writes) {unmeasuredBatches++;continue;}
+        created+=receipt.writes.created;updated+=receipt.writes.updated;reused+=receipt.writes.reused;
+      }
+    } finally {rows.finalize();}
+    if(reviewedBatches!==state.reviewedBatches) fail('LEARN_STATE','receipt count disagrees with the learning cursor');
+    return {reviewedBatches,recordedBatches,nothingDurableBatches,unmeasuredBatches,characters,created,updated,reused,
+      note:'Acknowledged packets only. Counts are versions written or existing versions cited in measured reviews. Coverage is not evidence.'};
+  }).deferred();
+}
+
+// Only the live adapter knows which successful commits belong to the supplied review.
+// A v1 reference alone cannot distinguish creation from reuse of a previous record.
+function writeCounts(writes:readonly WikiRecordRef[],records:readonly WikiRecordRef[]) {
+  const written=new Set<string>();
+  let created=0;
+  for(const ref of writes) {
+    const key=ref.id+'@'+ref.version;
+    if(written.has(key)) continue;
+    written.add(key);
+    if(ref.version===1) created++;
+  }
+  const reused=records.reduce((n,ref)=>n+Number(!written.has(ref.id+'@'+ref.version)),0);
+  return {created,updated:written.size-created,reused};
+}
+export function learningComplete(store:MemoryStore,input:LearningCompletion,signal?:AbortSignal,writes?:readonly WikiRecordRef[]) {
   const cancelled=()=>{if(signal?.aborted) fail('LEARN_ABORTED','the review was cancelled; coverage was not advanced');};
   cancelled();
   const through=boundary(input.id), refs=input.records ?? [];
@@ -148,6 +248,7 @@ export function learningComplete(store:MemoryStore,input:LearningCompletion,sign
         fail('LEARN_RECORD',`${ref.id} v${ref.version} is missing, changed, STALE or unsupported by its source; recall and check it before completing`);
     }
     const receipt:LearningReceipt={id:input.id,time:new Date().toISOString(),outcome:input.outcome,summary:input.summary,records,
+      ...(writes ? {writes:writeCounts(writes,records)} : {}),
       sources:current.view.sources.map(({text:_,contextBefore:__,...source})=>source),inputHash};
     const state:State={schema:1,cursor:current.after,reviewedBatches:current.state.reviewedBatches+1,lastPacket:input.id};
     cancelled();

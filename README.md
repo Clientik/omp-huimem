@@ -9,7 +9,7 @@
 
 Keep project knowledge across sessions without a second model. Current facts live in readable files; evidence and revision history live in local SQLite. One OMP extension, no memory server, embeddings service, or separate memory model; the optional curator is one side request of the model your session already uses.
 
-> **v0.9.4 · OMP-only.** Runtime validation and its limits are recorded in [VALIDATION.md](docs/VALIDATION.md#release-094). Upstream Pi is not supported. Memory makes context easier to recover and inspect; it does not eliminate hallucinations.
+> **v0.10.0 · OMP-only.** Runtime validation and its limits are recorded in [VALIDATION.md](docs/VALIDATION.md#release-0100). Upstream Pi is not supported. Memory makes context easier to recover and inspect; it does not eliminate hallucinations.
 
 ## Why use it?
 
@@ -22,6 +22,32 @@ For developers working with an AI agent who want to stop explaining the same pro
 - **Bounded context.** The extension supplies a memory block of up to 9,000 characters: the rules, a list of the canonical files, and the records that match the question. The agent reads full sources when it needs them.
 
 ## Install
+
+**New in v0.10.0 — review a backlog without repeating the command.**
+
+- `/huimem learn all` reviews the queue as it stood at launch, one main-agent turn per
+  packet. New arrivals wait. No receipt means no next packet. `/huimem learn stop` finishes
+  the current packet; Esc interrupts. Run `learn all` again to resume. Large queues can be costly.
+- `/huimem learn preview` counts packets and characters, not tokens. `/huimem learn all 10`
+  caps this run at ten packets. `/huimem learn report` summarizes acknowledged reviews.
+  `/huimem usage` counts project records supplied, reread and marked stale in the retained
+  trace. Neither delivery nor rereading proves that an answer relied on a record.
+- `/huimem auto learn on 5` opts the project into one packet per five completed interactive
+  user requests (1–1000; default interval 5). `/huimem auto learn off` disables it. It is
+  off by default, separate from the curator, and not enabled by `auto all on`.
+  `/huimem learn status` shows progress without a model turn.
+- `/huimem auto learn smart 5` counts substantive requests and can trigger earlier after
+  three different file edits, a completed phase, a recovered check or 6,000 characters of
+  conversation. Acknowledgements stay in the queue. Automatic review still covers one packet.
+- When automatic review is off, the terminal shows the opt-in command once per project
+  per process. The hint does not call the model or change settings. `/huimem auto reminders off`
+  silences it along with other save reminders.
+- An explicit `decision/rejected` keeps the user's words and optional `reconsiderWhen`.
+  Use the same ID for corrections, a distinct `topic` per choice and `exceptionTo` with
+  narrower `when.paths` for an exception. File results can flag a rejection or an earlier
+  failing check that passed after edits. That sequence alone does not establish a cause.
+- Empty unused tool fields from strict providers no longer break review or commit. Windows
+  line endings are supported without accepting edited Wiki pages or paraphrased quotes.
 
 **New in v0.9.4 — source-preserving recovery:**
 
@@ -114,8 +140,8 @@ For developers working with an AI agent who want to stop explaining the same pro
   extra model request over the cached conversation per such turn; `/huimem curator off` stops it.
 - **Before compaction, not after.** Near the estimated compaction point the block says
   `CONTEXT_NEARLY_FULL` once per compaction cycle, until the agent saves.
-- **Backlog hint.** With 30 or more unreviewed messages, the user is told once per process that
-  `/huimem learn` can review them. The model is not told and nothing starts by itself.
+- **Backlog hint.** Originally shown after 30 unreviewed messages; v0.10.0 shows the
+  automatic review command at startup instead.
 - **One memory per project.** `/huimem init` sets `memory.backend: 'off'` in the project's
   `.omp/config.yml`, also in an existing file: one line is edited, comments and other keys stay.
   OMP's own `local` memory is not "off": it injects summaries of up to 5,000 tokens and runs
@@ -359,7 +385,7 @@ You need [OMP](https://github.com/can1357/oh-my-pi) with a configured main model
 **Legacy ADRs:** `/huimem adr-audit` lists ADRs without a basis section that can be moved into the contract, and writes nothing. `/huimem adr-audit apply` inserts the user's quote from the registry as the basis and keeps every original line under an "Interpretation [?]" heading, after a byte-exact backup to `.memory/adr-backup/`. A document is migrated only when exactly one accepted decision names it by path, its rationale is an exact excerpt of the quote, and the quote is re-checked at migration time against the stored message, which must exist and belong to the user; otherwise it is reported as `UNVERIFIED` and nothing is written. v0.5.0 skipped that last check: if you ran `apply` with it on an edited, merged or restored database, compare each migrated basis with the original message. Linked conversation decisions show STALE afterwards. In a preregistered 20-vs-20 test the migrated documents had no outright misattribution, but a reliability gain over unmigrated ones was not statistically proven.
 
 ```sh
-omp plugin install github:Clientik/omp-huimem#v0.9.4
+omp plugin install github:Clientik/omp-huimem#v0.10.0
 ```
 
 > [!IMPORTANT]
@@ -381,7 +407,7 @@ After `init`, ask the agent to use the `initmem` skill to map the actual code. D
 **Installation status:** installing from GitHub was tested end to end on Windows with OMP 18.1.5 and again with 18.11.0 — the plugin installed, registered, and ran across live sessions. Direct loading also works:
 
 ```sh
-git clone --branch v0.9.4 https://github.com/Clientik/omp-huimem.git
+git clone --branch v0.10.0 https://github.com/Clientik/omp-huimem.git
 # Run from your working project, using the cloned repository's absolute path:
 omp --extension /absolute/path/omp-huimem/dist/index.js
 ```

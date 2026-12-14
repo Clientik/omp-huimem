@@ -187,7 +187,10 @@ test('doctor explains transitive, retired and changed dependencies and invalid e
   enable(dir);
   const s=new MemoryStore(dir);
   try {
+    const veto='Reject polling: excessive network use.';
     s.commit('r',[seed(s,'c'),seed(s,'ret'),seed(s,'quoted'),
+      {id:'veto',kind:'decision',status:'rejected',text:'Polling',rationale:'excessive network use',expectedVersion:0,
+        source:{episode:s.capture('r','user',veto),quote:veto}},
       {...seed(s,'dec','decision','accepted'),rationale:'Keep the current design'}],'base');
     s.commit('r',[{...seed(s,'b'),dependsOn:[{id:'c'}]},{...seed(s,'x'),dependsOn:[{id:'ret'}]}],'mid');
     s.commit('r',[{...seed(s,'a'),dependsOn:[{id:'b'}]}],'top');
@@ -195,6 +198,7 @@ test('doctor explains transitive, retired and changed dependencies and invalid e
     const episode=(id:string)=>s.current(id)!.source.episode!;
     s.db.query("UPDATE episodes SET text='Different wording' WHERE id=?").run(episode('quoted'));
     s.db.query("UPDATE episodes SET role='assistant' WHERE id=?").run(episode('dec'));
+    s.db.query("UPDATE episodes SET role='assistant' WHERE id=?").run(episode('veto'));
   } finally {s.close();}
   const found=Object.fromEntries(diagnoseMemory(dir).issues.map(i=>[`${i.code}@${i.target}`,i.message]));
   expect(found['STALE_RECORD@a']).toBe('b is STALE (c changed: version 1 -> 2)');
@@ -202,6 +206,7 @@ test('doctor explains transitive, retired and changed dependencies and invalid e
   expect(found['STALE_RECORD@x']).toBe('ret was retired in version 2');
   expect(found['EPISODE_EVIDENCE_INVALID@quoted']).toBe('Saved quote is absent from its source episode.');
   expect(found['EPISODE_EVIDENCE_INVALID@dec']).toBe('Accepted decision no longer has a user source.');
+  expect(found['EPISODE_EVIDENCE_INVALID@veto']).toBe('Rejected decision no longer has a user source.');
   expect(found['STALE_RECORD@ret']).toBeUndefined();
 }));
 

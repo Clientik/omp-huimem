@@ -26,13 +26,16 @@ type SourceCheck={record:CurrentRecord|null;evidence?:unknown};
 type SourceChecks=Pick<Map<string,SourceCheck>,'get'>;
 // A synchronous read owns this cache. Publication never reuses it across
 // validation phases; the next read checks current files and versions again.
-function readChecks(store:MemoryStore):SourceChecks {
+function readChecks(store:MemoryStore,onBrokenPin?:(source:string,dependency:string)=>void):SourceChecks {
   const records=new Map<string,SourceCheck>();
   let authority:ReturnType<MemoryStore['authority']>|undefined;
   const getAuthority=()=>authority ??= store.authority();
   return {get(id) {
     let check=records.get(id);
-    if(!check) {check={record:store.current(id,getAuthority)};records.set(id,check);}
+    if(!check) {
+      check={record:store.current(id,getAuthority,onBrokenPin && (dep=>onBrokenPin(id,dep)))};
+      records.set(id,check);
+    }
     return check;
   }};
 }
@@ -94,6 +97,9 @@ function encode(id:string,title:string,body:string,records:StoredSource[]) {
 }
 function decode(bytes:string,id:string):{meta:Metadata;body:string} {
   try {
+    // The generated header always ends in LF. Undo checkout conversion only
+    // for verification; the write guard still compares the original bytes.
+    if(bytes[bytes.indexOf('\n')-1]==='\r') bytes=bytes.replaceAll('\r\n','\n');
     const end=bytes.indexOf(' -->\n');
     if(!bytes.startsWith(MARKER) || end<0 || end>16000) throw new Error('missing runtime header');
     const meta=JSON.parse(bytes.slice(MARKER.length,end)) as Metadata;
@@ -206,17 +212,19 @@ export function wikiLint(store:MemoryStore) {
     return {checked:scanned.ids.length,issues:issues.slice(0,100),truncated:scanned.truncated || issues.length>100};
   }).deferred();
 }
-// Pages that cite one of `ids` and are STALE because of it. Reads only when a Wiki directory exists.
+// A page may cite the changed record directly or rely on it through pinned dependencies.
 export function wikiStaleFor(store:MemoryStore,ids:string[],limit=10) {
   const wanted=new Set(ids), pages:{id:string;title:string;hash:string;read:string;sources:{id:string;version:number;currentVersion:number|null;reasons:string[]}[]}[]=[];
   if(!wanted.size || !guardedDirectory(store)) return {pages,truncated:false};
   return store.db.transaction(()=>{
-    const scanned=directoryIDs(store), checks=readChecks(store);
+    const scanned=directoryIDs(store), affected=new Set<string>();
+    const checks=readChecks(store,(source,dependency)=>{if(wanted.has(dependency)) affected.add(source);});
     let matched=0;
     for(const id of scanned.ids) {
       const page=readPage(store,id,checks);
       if(page.error || !page.found || page.freshness!=='STALE' || !page.sources || !page.title || !page.hash || !page.read) continue;
-      const sources=page.sources.filter(source=>wanted.has(source.id) && !source.valid)
+      const sources=page.sources.filter(source=>!source.valid && (wanted.has(source.id)
+        || (source.version===source.currentVersion && affected.has(source.id))))
         .map(({id,version,currentVersion,reasons})=>({id,version,currentVersion,reasons}));
       if(!sources.length) continue;
       if(++matched<=limit) pages.push({id,title:page.title,hash:page.hash,read:page.read,sources});
@@ -342,7 +350,7 @@ export function wikiPublish(store:MemoryStore,input:WikiPublishInput):WikiPage &
       if(Buffer.byteLength(encoded.bytes,'utf8')>MAX_FILE) fail('WIKI_BODY','encoded page exceeds the bounded file size');
       const before=readBytes(path), old=before===null ? null : decode(before,input.id);
       if(input.expectedHash!==undefined && old?.meta.hash!==input.expectedHash) fail('WIKI_CONFLICT','expectedHash differs from current page');
-      if(before===encoded.bytes) return {...view(store,old!.meta,old!.body),unchanged:true};
+      if(old?.meta.hash===encoded.hash) return {...view(store,old.meta,old.body),unchanged:true};
       if(before!==null && input.expectedHash===undefined) fail('WIKI_CONFLICT','read the existing page and provide expectedHash before replacing it');
       temp=resolve(directory,`.${input.id}-${randomUUID()}.tmp`);
       const fd=openSync(temp,'wx',0o600);

@@ -54,6 +54,28 @@ describe('source-backed derived wiki',()=>{
     expect(()=>wikiPublish(store,{...page,expectedHash:first.hash})).toThrow('WIKI_CONFLICT');
   }));
 
+  test('a Windows checkout keeps the Wiki digest, freshness checks and optimistic writes',()=>fixture((store,root)=>{
+    record(store);
+    const input={...page,body:'SQLite.\n\nThe local store.'}, first=wikiPublish(store,input);
+    const file=join(root,'.memory/wiki/storage-guide.md'), crlf=readFileSync(file,'utf8').replaceAll('\n','\r\n');
+    writeFileSync(file,crlf);
+    expect(wikiRead(store,page.id)).toMatchObject({body:input.body,hash:first.hash,freshness:'current'});
+    expect(wikiLint(store).issues).toEqual([]);
+    expect(wikiPublish(store,input).unchanged).toBe(true);
+    expect(readFileSync(file,'utf8')).toBe(crlf);
+    expect(()=>wikiPublish(store,{...page,expectedHash:'0'.repeat(64)})).toThrow('WIKI_CONFLICT');
+    record(store,'active',1);
+    expect(wikiRead(store,page.id)).toMatchObject({body:input.body,freshness:'STALE'});
+    expect(wikiLint(store).issues[0].code).toBe('WIKI_STALE');
+    const updated={...input,records:[{id:'storage',version:2}],expectedHash:first.hash};
+    expect(wikiPublish(store,updated).freshness).toBe('current');
+    const edited=crlf.replace('The local store.','An edited store.');
+    writeFileSync(file,edited);
+    expect(wikiRead(store,page.id).error).toContain('WIKI_CORRUPT');
+    expect(()=>wikiPublish(store,updated)).toThrow('WIKI_CORRUPT');
+    expect(readFileSync(file,'utf8')).toBe(edited);
+  }));
+
   // ЗАМЕРЕНО 2026-10-25 на ai1/qwen38-flash-next (0.8.3, раунд 1): модель вызвала wiki plan до
   // своего commit и не узнала, что этот commit сделал страницу architecture STALE; разбор завершён
   // без обновления Wiki. Ответ commit называет такие страницы сам.
@@ -68,6 +90,27 @@ describe('source-backed derived wiki',()=>{
     expect(stale.pages[0]).toMatchObject({id:'storage-guide',read:expect.stringContaining('id=storage-guide')});
     expect(stale.pages[0].sources).toEqual([expect.objectContaining({id:'storage',version:1,currentVersion:2})]);
     expect(wikiStaleFor(store,['other'])).toEqual({pages:[],truncated:false});
+  }));
+
+  test('Wiki advisories follow changed pins through derived records, not links or unrelated stale sources',()=>fixture(store=>{
+    record(store);
+    const quote='Backup uses the local database.', source={episode:store.capture('wiki','user',quote),quote};
+    const fact={kind:'fact',status:'active',text:quote,expectedVersion:0,source};
+    store.commit('wiki',[
+      {...fact,id:'backup',dependsOn:[{id:'storage'}]},
+      {...fact,id:'restore',dependsOn:[{id:'backup'}]},
+      {...fact,id:'index',links:['storage']},
+    ],'Backup procedure');
+    wikiPublish(store,{...page,records:[{id:'restore',version:1},{id:'index',version:1}]});
+    store.commit('wiki',[{...fact,id:'index',expectedVersion:1,text:'Changed index'}],'Index');
+    expect(wikiStaleFor(store,['storage']).pages).toEqual([]);
+    record(store,'retired',1);
+    const result=wikiStaleFor(store,['storage']);
+    expect(result.pages.map(p=>p.id)).toEqual([page.id]);
+    expect(result.pages[0].sources).toEqual([expect.objectContaining({id:'restore',version:1,currentVersion:1,
+      reasons:expect.arrayContaining([expect.stringContaining('storage was retired')])})]);
+    expect(wikiStaleFor(store,['backup']).pages).toEqual([]);
+    expect(wikiRead(store,page.id).body).toBe(page.body);
   }));
 
   test('new record versions mark pages stale, and old pinned versions cannot publish',()=>fixture(store=>{

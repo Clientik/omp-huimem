@@ -52,6 +52,23 @@ describe('evidence checks', () => {
     expect(out.characters).toBe(10000 + QUOTE.length);
   }));
 
+  test('file quotes recover the original line breaks, never different text or a new file hash',()=>withStore((s,dir)=>{
+    const path='tools.lock', file=join(dir,path), raw='header\r\none\r\n  two\nthree\r\nend';
+    writeFileSync(file,raw);
+    const source=s.fileSource(path,'one\n  two\nthree\n');
+    expect(source.quote).toBe('one\r\n  two\nthree\r\n');
+    expect(source.hash).toBe(s.fileSource(path,'header').hash);
+    expect(()=>s.fileSource(path,'one\n two\nthree')).toThrow('SOURCE');
+    expect(()=>s.fileSource(path,'one\rtwo')).toThrow('SOURCE');
+    s.commit('run',[{id:'tools',kind:'fact',status:'active',expectedVersion:0,text:'Pinned tools',source}],'Tools');
+    expect(s.verifyRecord('tools')).toMatchObject({match:true,quoteCharacters:source.quote.length});
+    writeFileSync(file,raw.replaceAll('\r\n','\n'));
+    expect(s.verifyRecord('tools')).toMatchObject({match:false,detail:expect.stringContaining('changed')});
+    expect(s.fileSource(path,'one\r\n  two\r\nthree').quote).toBe('one\n  two\nthree');
+    const episode=s.capture('run','user',raw);
+    expect(s.episodeSource(episode,'one\n  two')).toMatchObject({found:false});
+  }));
+
   test('a record whose source file changed is unconfirmed with the reason', () => withStore((s, dir) => {
     mkdirSync(join(dir, '.memory'), { recursive: true });
     writeFileSync(join(dir, '.memory', 'DESIGN.md'), 'закрытия вкладок в tabs нет\n');

@@ -1,11 +1,13 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { AUTOMATION, LIMITS, REQUIRED_MAX, DOCUMENTS_MAX, documentPath, readSettings, writeSettings, SETTINGS_PATH, type Automation, type Settings } from '../memory/settings';
+import { AUTOMATION, AUTO_LEARN, LIMITS, REQUIRED_MAX, DOCUMENTS_MAX, documentPath, readSettings, writeSettings, SETTINGS_PATH, type Automation, type Settings } from '../memory/settings';
 import { apply, audit } from '../memory/adr-audit';
 import { initProject } from '../memory/starter';
 import { diagnoseMemory, formatDoctor } from '../memory/doctor';
 import { PLUGIN_VERSION, upgradeNotes } from '../memory/version';
-import { learningStatus } from '../memory/learning';
+import { MemoryStore } from '../memory/core';
+import { learningPreview, learningReport, learningStatus } from '../memory/learning';
+import { usageReport } from '../memory/usage';
 import { recoverProjection } from '../memory/projection';
 
 // Два способа управления поверх одного ядра run(): экран настроек в интерактивном терминале
@@ -28,7 +30,10 @@ export type CommandDeps = {
   setPaused: (ctx: any, value: boolean) => void;
   personalEnabled: () => Promise<boolean>;
   setPersonalEnabled: (value: boolean) => Promise<void>;
-  learn: (ctx: Parameters<CommandDeps['store']>[0]) => Promise<void>;
+  learn: (ctx: Parameters<CommandDeps['store']>[0], all: boolean, limit?:number) => Promise<string | undefined>;
+  learnState: () => {review: string | null; packet: number | null; completedRequests: number};
+  resetLearnCount: () => void;
+  stopLearning: () => string;
   // Только чтение. Уровень размышления принадлежит OMP; память его показывает, но не меняет:
   // ЗАМЕРЕНО 2026-10-14 в HUICAD — проектный autoThinkingMaxEffort: high не перекрыл глобальный
   // max, и расхождение пришлось искать по файлам сессий. Метода может не быть в старом OMP.
@@ -47,7 +52,7 @@ type AutoKey = Automation | 'curator';
 const AUTO: { name: string; key: AutoKey; label: string; cost: string }[] = [
   { name: 'curator', key: 'curator', label: 'Curator', cost: 'After an unsaved turn and before compaction, one side request of the session model proposes records; quotes are checked by code, records stay proposed. One extra model request per such turn.' },
   { name: 'journal', key: 'journal', label: 'Work journal', cost: 'Code records todo progress, changed files, failed commands and passed checks from tool calls; the next run sees them when no checkpoint was saved. No model calls.' },
-  { name: 'files', key: 'fileNotes', label: 'File notes', cost: 'The first read or edit of a file names records that cite it and tasks due for it: one line in that tool result.' },
+  { name: 'files', key: 'fileNotes', label: 'File notes', cost: 'At first read/edit: linked records, tasks due, scoped decisions and prior check recoveries from the work journal. No model calls.' },
   { name: 'reminders', key: 'reminders', label: 'Save reminders', cost: 'CONTEXT_NEARLY_FULL in the block before compaction; CHECKPOINT_MISSING and LEARN_SUGGESTED notifications.' },
   { name: 'status', key: 'statusLine', label: 'Status line', cost: 'Records, proposals waiting for you and curator state in the OMP footer.' },
 ];
@@ -55,6 +60,13 @@ const autoOn = (cfg: Settings, key: AutoKey) => key === 'curator' ? cfg.curator 
 const autoPatch = (key: AutoKey, on: boolean): Partial<Settings> => key === 'curator' ? { curator: on ? 'auto' : 'off' } : { [key]: on };
 // Проверка полноты: каждая настройка автоматики названа в AUTO.
 if (AUTOMATION.some(key => !AUTO.some(a => a.key === key))) throw new Error('AUTO must list every automation setting');
+
+const LEARN_COST = 'One main-agent turn per packet. Enter N for every N requests; smart N ignores acknowledgements and may trigger earlier on 3 files, a completed phase, recovered check or 6000 characters. Off by default.';
+const LEARN_USAGE = `Usage: /huimem auto learn on [N] | smart [N] | off (N=${AUTO_LEARN.min}–${AUTO_LEARN.max}, default ${AUTO_LEARN.default}). ${LEARN_COST}`;
+function learnLabel(cfg: Settings) {
+  if(cfg.autoLearnSmart) return `Auto learning: SMART (${cfg.autoLearnEvery} substantial requests or work threshold)`;
+  return cfg.autoLearnEvery ? `Auto learning: ON every ${cfg.autoLearnEvery} request(s)` : 'Auto learning: OFF';
+}
 
 const HELP = [
   'Usage:',
@@ -65,8 +77,14 @@ const HELP = [
   '  /huimem resume       allow commits again',
   '  /huimem personal on|off   explicitly allow or disable profile-owned personal memory (not project settings)',
   '  /huimem learn        review one source packet and curate useful Wiki knowledge in one ordinary main-agent turn',
+  '  /huimem learn preview   count pending packets and source characters, not tokens or price',
+  '  /huimem learn all [N]   review up to N packets of the current backlog (omit N for all); new sources wait',
+  '  /huimem learn report    show results of acknowledged reviews; no model call',
+  '  /huimem usage           project deliveries, explicit rereads and stale versions; not proof of influence',
+  '  /huimem learn stop   stop continuous review after the current packet (Esc interrupts the turn)',
+  `  /huimem auto learn on [N] | smart [N] | off    ${LEARN_COST} Default N=${AUTO_LEARN.default}.`,
   '  /huimem curator on|off   side request of the session model that proposes missed records (default on)',
-  '  /huimem auto [<name>|all on|off]   automation: ' + AUTO.map(a => a.name).join(', ') + ' (all on by default)',
+  '  /huimem auto [<name>|all on|off]   automation: ' + AUTO.map(a => a.name).join(', ') + '; all on never opts in to learning',
   '  /huimem learn status inspect the review backlog without a model turn',
   '  /huimem              memory state for this project',
   '  /huimem recall <N>   recall budget in characters (' + LIMITS.recallBudget.min + '–' + LIMITS.recallBudget.max + ')',
@@ -98,7 +116,9 @@ const OMP_KEYS: [string, string][] = [
 
 export function registerSettingsCommand(pi: any, deps: CommandDeps) {
   const send = (text: string) =>
-    pi.sendMessage({ customType: 'huimem-settings', content: text, display: true });
+    // OMP can queue ordinary custom rows as steers during prompt teardown, even
+    // without triggerTurn. A receipt, diagnostic or limit message is for the human.
+    pi.sendMessage({ customType: 'huimem-settings', content: text, display: true, excludeFromContext:true });
 
   // Одно ядро для подкоманд и экрана настроек: экран вызывает те же действия, поэтому
   // проверки пределов, require и init не расходятся между двумя способами управления.
@@ -114,15 +134,34 @@ export function registerSettingsCommand(pi: any, deps: CommandDeps) {
           : 'Personal memory OFF in this OMP profile. No personal capture, reads, commits or injection; existing saved data is preserved.');
       } catch (error) {return say(String(error));}
     }
+    if(verb==='usage' || (verb==='learn' && (value==='preview' || value==='report'))) {
+      if(verb==='usage' && value) return say('Usage: /huimem usage');
+      if(!deps.deployed(ctx)) return say(deps.notEnabled);
+      if(!deps.switchedOn(ctx)) return say('PROJECT_MEMORY_OFF: use /huimem on before reading diagnostics.');
+      if(!existsSync(resolve(ctx.cwd,'.memory/runtime/state.sqlite'))) return say('No project history yet. No packets or retrieval receipts.');
+      try {
+        const reader=new MemoryStore(ctx.cwd,{readOnly:true});
+        try {
+          const result=verb==='usage' ? usageReport(reader) : value==='preview' ? learningPreview(reader) : learningReport(reader);
+          return say(JSON.stringify(result,null,2));
+        } finally {reader.close();}
+      } catch(error) {return say(String(error));}
+    }
     if (verb==='learn') {
       try {
         if(value==='status') {
           if(!deps.deployed(ctx)) return say(deps.notEnabled);
           if(!deps.switchedOn(ctx)) return say('PROJECT_MEMORY_OFF: use /huimem on before inspecting learning.');
-          return say(JSON.stringify(learningStatus(deps.store(ctx)),null,2));
+          const {autoLearnEvery,autoLearnSmart}=readSettings(ctx.cwd);
+          return say(JSON.stringify({...learningStatus(deps.store(ctx)),...deps.learnState(),autoLearnEvery,autoLearnSmart},null,2));
         }
-        if(value) return say('Usage: /huimem learn [status]');
-        await deps.learn(ctx);
+        if(value==='stop') return say(deps.stopLearning());
+        const all=value?.match(/^all(?: ([1-9]\d*))?$/);
+        const limit=all?.[1] ? Number(all[1]) : undefined;
+        if((value && !all) || (limit!==undefined && !Number.isSafeInteger(limit)))
+          return say('Usage: /huimem learn [all [N]|stop|status|preview|report] (N = positive whole packet count)');
+        const result=await deps.learn(ctx,!!all,limit);
+        if(result) return say(result);
       } catch(error) {return say(String(error));}
       return;
     }
@@ -159,17 +198,32 @@ export function registerSettingsCommand(pi: any, deps: CommandDeps) {
     // Вся автоматика одной подкомандой: показать, переключить одну часть или всё сразу.
     if (verb === 'auto') {
       if (!deps.deployed(ctx)) return say(deps.notEnabled);
-      const [name, state] = (value ?? '').split(/\s+/).filter(Boolean);
+      const [name, state, interval, extra] = (value ?? '').split(/\s+/).filter(Boolean);
       const cfg = readSettings(ctx.cwd);
-      const list = () => AUTO.map(a => `${a.name.padEnd(10)} ${autoOn(readSettings(ctx.cwd), a.key) ? 'ON ' : 'OFF'}  ${a.cost}`).join('\n');
-      if (!name) return say(`Automation in this project (${SETTINGS_PATH}):\n${list()}\nUsage: /huimem auto <name>|all on|off`);
+      const list = (settings: Settings) => [...AUTO.map(a => `${a.name.padEnd(10)} ${autoOn(settings, a.key) ? 'ON ' : 'OFF'}  ${a.cost}`),
+        `${learnLabel(settings)}. ${LEARN_COST}`].join('\n');
+      if (!name) return say(`Automation in this project (${SETTINGS_PATH}):\n${list(cfg)}\nUsage: /huimem auto <name>|all on|off\n${LEARN_USAGE}`);
+      if (name==='learn') {
+        if (!state) return say(`${learnLabel(cfg)}. ${LEARN_USAGE}`);
+        if (deps.subagent(ctx)) return say('MAIN_AGENT_REQUIRED: change auto learning in the main session.');
+        if (extra || !['on','smart','off'].includes(state) || (state==='off' && interval)) return say(LEARN_USAGE);
+        const n=interval===undefined ? AUTO_LEARN.default : Number(interval);
+        if ((interval && !/^[1-9]\d*$/.test(interval)) || n>AUTO_LEARN.max) return say(LEARN_USAGE);
+        const saved=writeSettings(ctx.cwd,{autoLearnEvery:state==='off' ? 0 : n,autoLearnSmart:state==='smart'});
+        if(saved.autoLearnEvery!==cfg.autoLearnEvery || saved.autoLearnSmart!==cfg.autoLearnSmart) deps.resetLearnCount();
+        deps.refreshStatus(ctx);
+        return say(`${learnLabel(saved)}. ${LEARN_COST}`);
+      }
       const targets = name === 'all' ? AUTO : AUTO.filter(a => a.name === name);
-      if (!targets.length || (state !== 'on' && state !== 'off'))
-        return say(`Usage: /huimem auto <${AUTO.map(a => a.name).join('|')}|all> on|off`);
-      writeSettings(ctx.cwd, Object.assign({}, ...targets.map(a => autoPatch(a.key, state === 'on'))));
+      if (!targets.length || interval || (state !== 'on' && state !== 'off'))
+        return say(`Usage: /huimem auto <${AUTO.map(a => a.name).join('|')}|all> on|off\n${LEARN_USAGE}`);
+      const patch:Partial<Settings>=Object.assign({}, ...targets.map(a => autoPatch(a.key, state === 'on')));
+      // The old "all on" restores defaults; it is not consent for extra main-agent turns.
+      if(name==='all' && state==='off') patch.autoLearnEvery=0;
+      const saved=writeSettings(ctx.cwd,patch);
+      if(saved.autoLearnEvery!==cfg.autoLearnEvery) deps.resetLearnCount();
       deps.refreshStatus(ctx);
-      const changed = targets.filter(a => autoOn(cfg, a.key) !== (state === 'on')).map(a => a.name);
-      return say(`Automation ${state.toUpperCase()}: ${targets.map(a => a.name).join(', ')}${changed.length ? '' : ' (already so)'}.\n${list()}`);
+      return say(`Automation ${state.toUpperCase()}: ${targets.map(a => a.name).join(', ')}.\n${list(saved)}`);
     }
 
     // Память включается явной командой в выбранном проекте, а не сама в каждом каталоге:
@@ -425,7 +479,9 @@ export function registerSettingsCommand(pi: any, deps: CommandDeps) {
       else if (writer === PLUGIN_VERSION) build += ' · database stamped by this version';
       try {
         const progress=learningStatus(s);
-        learning=`${progress.pendingSources} pending source(s) · ${progress.reviewedBatches} reviewed packet(s)`;
+        const state=deps.learnState();
+        learning=`${progress.pendingSources} pending source(s) · ${progress.reviewedBatches} reviewed packet(s)`
+          + (state.review ? ` · ${state.review} #${state.packet ?? '-'}` : '') + ` · ${learnLabel(cfg)}`;
       } catch(error) {learning='ERROR: '+String(error);}
     } catch (e) { counts = 'ERROR: ' + String(e); }
     const a = on ? deps.architecture(ctx) : { configured: false, ok: false, failures: [] };
@@ -509,10 +565,25 @@ export function registerSettingsCommand(pi: any, deps: CommandDeps) {
         ['Check memory', hidden ? 'WARNING: project_memory is not available in this session. Shows the cause and the fix.'
           : 'Inspect sources, required records and task drift; no repairs.',
           async () => { await run(hidden ? 'omp' : 'doctor', undefined, ctx); return true; }],
-        ['Curate Wiki from sources', 'Starts one intentional main-agent turn; summaries never become evidence.',
-          async () => {await run('learn',undefined,ctx);return true;}],
-        [`Automation: ${AUTO.filter(a => autoOn(cfg, a.key)).length}/${AUTO.length} on`,
-          'Curator, work journal, file notes, save reminders, status line: what runs by itself and what it costs.',
+        ['Learning and Wiki', 'Review one packet, the current backlog, or inspect progress without a model turn.',
+          async () => subScreen(ctx,'Learning · one main-agent turn per packet',async()=>[
+            ['Learning status','Pending sources, active review and auto interval. No model call.',
+              async()=>{await run('learn','status',ctx);return true;}],
+            ['Preview queue','Count packets, original text and repeated context without a model call.',
+              async()=>{await run('learn','preview',ctx);return true;}],
+            ['Curate Wiki from sources','Review one packet. Summaries never become evidence.',
+              async()=>{await run('learn',undefined,ctx);return true;}],
+            ['Review up to N packets','Limit the number of main-agent turns. New arrivals wait.',
+              async()=>{const n=await ui.input('Maximum packets (positive integer)','10');if(!n?.trim()) return;await run('learn','all '+n.trim(),ctx);return true;}],
+            ['Review all pending sources','One turn per packet until the initial queue ends. This can spend many tokens. Esc interrupts.',
+              async()=>{await run('learn','all',ctx);return true;}],
+            ['Stop continuous review','Finish the current packet without starting another.',
+              async()=>{await run('learn','stop',ctx,note);}],
+            ['Learning report','Results recorded at completion, not a measure of correctness.',
+              async()=>{await run('learn','report',ctx);return true;}],
+          ])],
+        [`Automation: ${AUTO.filter(a => autoOn(cfg, a.key)).length+(cfg.autoLearnEvery ? 1 : 0)}/${AUTO.length+1} on`,
+          'Auto learning, curator, work journal, file notes, save reminders and status line: what runs by itself and what it costs.',
           async () => automationScreen(ctx)],
         ['Advanced settings', 'Limits, required records, commits pause, personal memory, architecture rules, ADR migration.',
           async () => advancedScreen(ctx)],
@@ -537,14 +608,22 @@ export function registerSettingsCommand(pi: any, deps: CommandDeps) {
   // Каждая часть автоматики — переключатель с ценой в описании; «всё» — одним пунктом.
   function automationScreen(ctx: any) {
     const note = (text: string) => ctx.ui.notify(text, 'info');
-    return subScreen(ctx, 'Automation · all on by default · Enter toggles', async () => {
+    return subScreen(ctx, 'Automation · auto learning requires explicit opt-in', async () => {
       const cfg = readSettings(ctx.cwd);
       const all = AUTO.every(a => autoOn(cfg, a.key));
       return [
         ...AUTO.map(a => [`${a.label}: ${autoOn(cfg, a.key) ? 'ON' : 'OFF'}`, a.cost,
           async () => { await run('auto', `${a.name} ${autoOn(cfg, a.key) ? 'off' : 'on'}`, ctx, note); }] as MenuItem),
+        [learnLabel(cfg), LEARN_COST, async () => {
+          if(cfg.autoLearnEvery) {await run('auto','learn off',ctx,note);return;}
+          const value=await ctx.ui.input(`N or smart N (${AUTO_LEARN.min}–${AUTO_LEARN.max}, Enter = ${AUTO_LEARN.default})`,String(AUTO_LEARN.default));
+          if(value!==undefined) {
+            const input=value.trim();
+            await run('auto',/^smart(?:\s|$)/.test(input) ? `learn ${input}` : `learn on ${input}`,ctx,note);
+          }
+        }],
         [all ? 'Switch all automation OFF' : 'Switch all automation ON',
-          all ? 'Manual mode: memory works only through project_memory calls and /huimem commands.' : 'Restore the defaults: every part on.',
+          all ? 'Also disables automatic learning.' : 'Restore the five default automations. Auto learning stays as set.',
           async () => { await run('auto', `all ${all ? 'off' : 'on'}`, ctx, note); }],
       ];
     });
@@ -597,6 +676,8 @@ export function registerSettingsCommand(pi: any, deps: CommandDeps) {
         async () => { await run('sync', undefined, ctx, note); }],
       ['Last memory block', 'Diagnostics of the block prepared for the model; not proof it was used.',
         async () => { await run('context', undefined, ctx); return true; }],
+      ['Memory usage', 'Project deliveries, subsequent rereads and stale versions in retained receipts. Not proof of influence.',
+        async () => { await run('usage',undefined,ctx); return true; }],
       ['OMP settings that affect memory', 'Shown only; the plugin does not change OMP config.',
         async () => { await run('omp', undefined, ctx); return true; }],
     ]);

@@ -80,7 +80,8 @@ export function diagnoseMemory(root:string):DoctorReport {
             const source=store!.episode(row.data.source.episode);
             const problem=!source ? 'Source episode is missing.'
               : typeof source.text!=='string' || !source.text.includes(row.data.source.quote) ? 'Saved quote is absent from its source episode.'
-              : row.data.kind==='decision' && row.data.status==='accepted' && source.role!=='user' ? 'Accepted decision no longer has a user source.' : undefined;
+              : row.data.kind==='decision' && ['accepted','rejected'].includes(row.data.status) && source.role!=='user'
+                ? `${row.data.status==='accepted'?'Accepted':'Rejected'} decision no longer has a user source.` : undefined;
             if(problem) add('warning','EPISODE_EVIDENCE_INVALID',row.id,problem,
               'Inspect the original message and record history. Restore verified evidence or explicitly revise the record; do not invent a replacement quote.');
           }

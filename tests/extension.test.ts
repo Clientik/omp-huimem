@@ -1,6 +1,7 @@
 import { describe, test, expect } from 'bun:test';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync, symlinkSync } from 'node:fs';
 import { join } from 'node:path';
+import { setImmediate as nextTurn } from 'node:timers/promises';
 import { MemoryStore } from '../src/memory/core';
 import { LIMITS } from '../src/memory/settings';
 import installSource from '../src/extensions/project-memory';
@@ -75,6 +76,137 @@ test('form answers retain their question across restart without aliasing identic
     const recalled=await f.tools.project_memory.execute('read',{op:'recall',scope:'session',id:'session-choice'},null,null,f.ctx);
     const original=await f.tools.project_memory.execute('form',{op:'episodes',scope:'session',id:recalled.details.source.answers},null,null,f.ctx);
     expect(original.details.text).toBe(forms[0]);
+  }finally{f.clean();}
+});
+
+test('strict tool calls with empty unused fields preserve actual source, dependency pins and file line endings',async()=>{
+  const f=fixture();try {
+    const basis='Retain the version from the lock file.';
+    await memoryBlock(f,basis);
+    writeFileSync(join(f.dir,'tools.lock'),'name = "plugin"\r\nversion = 1\r\n');
+    const s=new MemoryStore(f.dir);try {
+      const episode=s.episodes('Retain',{role:'user'}).hits[0].id;
+      const empty={hash:'',answers:'',path:'',episode:''};
+      const common={expectedVersion:0,kind:'fact',status:'active',links:[],when:{paths:[]},topic:'',reconsiderWhen:'',exceptionTo:''};
+      const first={...common,id:'policy',text:basis,dependsOn:[],source:{...empty,origin:'episode',quote:basis,episode}};
+      const file={...common,id:'version',text:'Version 1',source:{...empty,origin:'file',path:'tools.lock',quote:'name = "plugin"\nversion = 1'},
+        dependsOn:[{id:'policy',version:1,path:'',hash:''},{id:'',version:0,path:'tools.lock',hash:''}]};
+      const save=(changes:unknown[])=>f.tools.project_memory.execute('save',{op:'commit',changes,summary:'Version pinned'},null,null,f.ctx);
+      expect((await save([first,file])).details.saved).toBe(2);
+      expect(s.current('policy')!.source.answers).toBeUndefined();
+      const saved=s.current('version')!;
+      expect(saved.source.quote).toBe('name = "plugin"\r\nversion = 1');
+      expect(saved.dependsOn).toEqual([{id:'policy',version:1},{path:'tools.lock',hash:saved.source.hash}]);
+      expect((await save([{...first,id:'bad-answer',source:{...first.source,answers:'missing'}}])).details.code).toBe('SOURCE');
+      expect((await save([{...file,id:'ambiguous',dependsOn:[{id:'policy',path:'tools.lock'}]}])).details.code).toBe('INVALID_DEPENDENCIES');
+      expect((await save([{...file,id:'stale',dependsOn:[{id:'',version:0,path:'tools.lock',hash:'0'.repeat(64)}]}])).details.code).toBe('DEPENDENCY_HASH');
+    } finally {s.close();}
+  }finally{f.clean();}
+});
+
+test('explicit rejection preserves the user basis and warns only on relevant work',async()=>{
+  const f=fixture();try {
+    const quote='Не вводим Redis: лишний сервис. Пересмотр только после замера.';
+    await memoryBlock(f,quote);
+    const save=(change:unknown)=>f.tools.project_memory.execute('save',{op:'commit',changes:[change]},null,null,f.ctx);
+    const veto={id:'cache',kind:'decision',topic:'storage/cache',status:'rejected',expectedVersion:0,text:'Redis',
+      rationale:'лишний сервис',reconsiderWhen:'только после замера',when:{paths:['src/cache/*.ts']},source:{origin:'user',quote}};
+    expect((await save({...veto,reconsiderWhen:'после релиза'})).details.code).toBe('RECONSIDER_SOURCE_REQUIRED');
+    expect((await save({...veto,rationale:'не хватает памяти'})).details.code).toBe('RATIONALE_SOURCE_REQUIRED');
+    expect((await save({...veto,source:{origin:'file',path:'x',quote}})).details.code).toBe('USER_SOURCE_REQUIRED');
+    expect((await save(veto)).details.saved).toBe(1);
+    expect((await save(veto)).details.unchanged).toEqual(['cache']);
+    const block=await memoryBlock(f,'Вернём Redis?');
+    expect(block).toContain('"status":"rejected"');
+    expect(block).toContain(quote);
+    const touch=(path:string,toolName='read')=>f.handlers.tool_result({toolName,input:{path},content:[{type:'text',text:'ok'}]},f.ctx);
+    expect(await touch('src/other/a.ts')).toBeUndefined();
+    const note=(await touch('src/cache/a.ts:1-3')).content[0].text;
+    expect(note).toContain('MEMORY_REJECTED');
+    expect(note).toContain(quote);
+    expect(note).toContain('cache v1');
+    expect(await touch('src/cache/b.ts','edit')).toBeUndefined();
+    const db=new MemoryStore(f.dir);try {
+      expect(db.verifyRecord('cache')).toMatchObject({role:'user',match:true,status:'rejected'});
+      const assistant=db.capture('other','assistant',quote);
+      expect((await save({...veto,id:'another',source:{origin:'episode',episode:assistant,quote}})).details.code).toBe('USER_SOURCE_REQUIRED');
+    } finally {db.close();}
+    await f.commands.huimem.handler('auto files off',f.ctx);
+    await memoryBlock(f,'Проверь кеш');
+    expect(await touch('src/cache/a.ts')).toBeUndefined();
+  }finally{f.clean();}
+});
+
+test('decision conflicts show both sources, preserve the batch and separate a scoped exception from a correction',async()=>{
+  const f=fixture();try {
+    const old='Отклоняю Redis: второй сервис.',next='Разрешаю Redis только для стенда.',now='Выбираю Redis: замеры готовы.';
+    const decision=(id:string,quote:string,status='accepted')=>({id,kind:'decision',status,topic:'cache/backend',
+      text:'Redis',rationale:quote,source:{origin:'user',quote},expectedVersion:0});
+    const save=(...changes:unknown[])=>f.tools.project_memory.execute('save',{op:'commit',summary:'decision',changes},null,null,f.ctx);
+    await memoryBlock(f,old);
+    const veto=decision('cache',old,'rejected');
+    expect((await save(veto)).details.saved).toBe(1);
+    expect((await save({...veto,expectedVersion:1,status:'accepted'})).details.code).toBe('DECISION_CONFLICT');
+    await memoryBlock(f,next);
+    const alias=decision('other',next);
+    const conflict=await save({id:'extra',kind:'fact',status:'active',text:next,source:alias.source,expectedVersion:0},{...alias,text:'Backend for caching'});
+    expect(conflict.details.code).toBe('DECISION_CONFLICT');
+    expect(conflict.details.message).toContain(old);
+    expect(conflict.details.message).toContain(next);
+    expect((await save({...alias,topic:undefined,text:' REDIS  ',status:'proposed'})).details.code).toBe('DECISION_CONFLICT');
+    const exception={...alias,exceptionTo:'cache',when:{paths:['staging/**']}};
+    expect((await save({...exception,when:undefined})).details.code).toBe('INVALID_EXCEPTION');
+    expect((await save({...exception,when:{paths:['**/*']}})).details.code).toBe('INVALID_EXCEPTION');
+    expect((await save(exception)).details.decisionReview[0].type).toBe('exception');
+    expect((await save(exception)).details.unchanged).toEqual(['other']);
+    const requirement={...decision('updates',next),topic:'cache/updates',text:'Staging updates',links:['cache']};
+    expect((await save(requirement)).details.decisionReview[0].type).toBe('requirement');
+    await memoryBlock(f,now);
+    const changed={...decision('cache',now),expectedVersion:1};
+    expect((await save(changed)).details.decisionReview[0].type).toBe('correction');
+    const db=new MemoryStore(f.dir);try {
+      expect(db.current('extra')).toBeNull();
+      expect(db.current('other')?.freshness).toBe('STALE');
+      const quote='I would use a file instead.',episode=db.capture('agent','assistant',quote);
+      const guess={...changed,expectedVersion:2,status:'proposed',text:quote,rationale:quote,source:{origin:'episode',quote,episode}};
+      expect((await save(guess)).details.code).toBe('DECISION_CONFLICT');
+      expect((await save({...guess,kind:'fact',topic:undefined})).details.code).toBe('DECISION_CONFLICT');
+      expect(db.current('cache')).toMatchObject({version:2,status:'accepted',source:{quote:now}});
+      expect(db.history('cache')).toHaveLength(2);
+      const pair=await save({...decision('x',now),topic:'new/topic'},{...decision('y',now,'rejected'),topic:'new/topic'});
+      expect(pair.details.code).toBe('DECISION_CONFLICT');
+      expect(db.current('x')).toBeNull();
+    }finally{db.close();}
+  }finally{f.clean();}
+});
+
+test('file pitfall requires an intervening edit and the same completed check, never an inferred cause',async()=>{
+  const f=fixture();try {
+    const event=(toolName:string,input:object,exitCode=0)=>f.handlers.tool_result({toolName,input,isError:!!exitCode,
+      content:[{type:'text',text:'ok'}],details:{exitCode}},f.ctx);
+    const edit=async(path:string)=>{writeFileSync(join(f.dir,path),'v1');await event('edit',{path});};
+    const read=(path:string)=>event('read',{path});
+    await memoryBlock(f,'Fix the regression');
+    await edit('early.ts');
+    await event('bash',{command:'bun test'},2);
+    await event('bash',{command:'bun test other'},1);
+    await edit('late.ts');
+    await event('bash',{command:'bun test'});
+    await memoryBlock(f,'Review file');
+    expect(await read('early.ts')).toBeUndefined();
+    const note=(await read('late.ts')).content[0].text;
+    expect(note).toContain('MEMORY_PITFALL');
+    expect(note).toContain('bun test');
+    expect(note).toContain('exit 2');
+    expect(note).not.toContain('bun test other');
+    expect(note).toContain('cause unknown');
+    expect(await read('late.ts')).toBeUndefined();
+    await memoryBlock(f,'Review after drift');
+    writeFileSync(join(f.dir,'late.ts'),'v2');
+    expect((await read('late.ts')).content[0].text).toContain('STALE');
+    await f.commands.huimem.handler('auto journal off',f.ctx);
+    await memoryBlock(f,'No journal');
+    expect(await read('late.ts')).toBeUndefined();
   }finally{f.clean();}
 });
 
@@ -487,18 +619,61 @@ test.each(['session_before_compact','auto_compaction_start'])('compaction remind
   } finally { f.clean(); }
 });
 
-// Минус «без /huimem learn старые диалоги не разбираются». Пользователь узнаёт о накопленном
-// один раз за процесс, уровнем сведения; модель об этом не слышит и ничего не запускает.
-test('the user is told once per process when unreviewed messages pile up',async()=>{
+test('learning hint at interactive startup needs no backlog, database, model turn or opt-in',async()=>{
   const f=fixture(); try {
-    const s=new MemoryStore(f.dir);
-    try { for(let n=0;n<30;n++) s.capture('old','user',`Сообщение номер ${n}`); } finally { s.close(); }
+    f.ctx.mode='tui';
+    await f.handlers.session_start({},f.ctx);
+    expect(f.levels).toEqual([{level:'info',message:expect.stringContaining('/huimem auto learn smart 5')}]);
+    expect(f.levels[0].message).toContain('Auto learning: OFF');
+    expect(f.levels[0].message).toContain('/huimem learn all');
+    expect(f.notices.some(n=>n.customType)).toBe(false);
+    expect(existsSync(join(f.dir,'.memory/runtime/state.sqlite'))).toBe(false);
+    expect(existsSync(join(f.dir,'.memory/settings.json'))).toBe(false);
+    await f.handlers.session_start({},f.ctx);
+    expect(await memoryBlock(f,'С чего начать?')).not.toContain('LEARN_SUGGESTED');
+    await f.handlers.session_stop({},f.ctx);
+    expect(f.levels.filter(l=>l.message.includes('LEARN_SUGGESTED'))).toHaveLength(1);
+  } finally { f.clean(); }
+});
+
+test('learning hint respects project switches, reminders, automatic modes and interactive main sessions',async()=>{
+  const f=fixture(); try {
+    f.ctx.mode='tui';
+    const settings=join(f.dir,'.memory/settings.json');
+    const start=async(ctx=f.ctx)=>f.handlers.session_start({},ctx);
+    for(const mode of ['print','json','rpc']) await start({...f.ctx,mode});
+    await start({...f.ctx,hasUI:false});
+    await start({...f.ctx,agent:{kind:'sub'}});
+    f.omp.activeTools=['read'];
+    await start();
+    f.omp.activeTools=['project_memory'];
+    for(const cfg of [{reminders:false},{autoLearnEvery:2},{autoLearnEvery:5,autoLearnSmart:true},{enabled:false}]) {
+      writeFileSync(settings,JSON.stringify(cfg));
+      await start();
+    }
+    expect(f.levels).toEqual([]);
+    await f.commands.huimem.handler('on',f.ctx);
+    expect(f.levels.map(l=>l.message)).toEqual([expect.stringContaining('/huimem auto learn smart 5')]);
+    const other=join(f.dir,'other');
+    mkdirSync(join(other,'.memory'),{recursive:true});
+    await start({...f.ctx,cwd:other});
+    expect(f.levels).toHaveLength(1);
+    writeFileSync(join(other,'.memory/MEMORY.md'),'# Memory');
+    await start({...f.ctx,cwd:other});
+    await start();
+    expect(f.levels.filter(l=>l.message.includes('LEARN_SUGGESTED'))).toHaveLength(2);
+  } finally { f.clean(); }
+});
+
+test('learning hint appears once after the first turn if the plugin loaded after startup',async()=>{
+  const f=fixture(); try {
+    f.ctx.mode='tui';
     await memoryBlock(f,'Работаем');
     await f.handlers.session_stop({},f.ctx);
     const hint=f.levels.filter((l:any)=>l.message.includes('LEARN_SUGGESTED'));
     expect(hint).toHaveLength(1);
     expect(hint[0].level).toBe('info');
-    expect(hint[0].message).toContain('/huimem learn');
+    expect(hint[0].message).toContain('/huimem auto learn smart 5');
     await memoryBlock(f,'Ещё');
     await f.handlers.session_stop({},f.ctx);
     expect(f.levels.filter((l:any)=>l.message.includes('LEARN_SUGGESTED'))).toHaveLength(1);
@@ -2132,6 +2307,212 @@ test('/huimem opens a settings screen in the terminal and applies choices throug
   } finally { f.clean(); }
 });
 
+test('smart learning ignores chatter without dropping it, then reviews one packet at the work threshold',async()=>{
+  const f=fixture();try {
+    f.ctx.isIdle=()=>true;
+    const cmd=(args:string)=>f.commands.huimem.handler(args,f.ctx);
+    scriptedUi(f,[starting('Automation'),starting('Auto learning:'),'smart 2','Back',undefined]);
+    await cmd('');
+    const turns=()=>f.notices.filter(n=>n.customType==='huimem-learn');
+    const work=async(prompt:string)=>{
+      await memoryBlock(f,prompt);
+      await f.handlers.agent_end({messages:[{role:'assistant',stopReason:'stop'}]},f.ctx);
+    };
+    for(const text of ['да','дальше!','Продолжай','ОК','yes','Use the local cache']) await work(text);
+    await cmd('learn status');
+    expect(JSON.parse(f.notices.at(-1).content)).toMatchObject({completedRequests:1,autoLearnEvery:2,autoLearnSmart:true});
+    expect(turns()).toHaveLength(0);
+    await work('Now compare the formats');
+    expect(turns()).toHaveLength(1);
+    expect(turns()[0].content).toContain('Продолжай');
+  }finally{f.clean();}
+});
+
+test.each(['files','phase','recovery','dialogue'])('smart learning triggers early on %s only after the user turn settles',async(signal)=>{
+  const f=fixture();try {
+    f.ctx.mode='tui';f.ctx.isIdle=()=>true;
+    await f.commands.huimem.handler('auto learn smart 100',f.ctx);
+    const tool=(toolName:string,input:object,details:object={},isError=false)=>f.handlers.tool_result({toolName,input,details,isError},f.ctx);
+    const turns=()=>f.notices.filter(n=>n.customType==='huimem-learn');
+    const end={messages:[{role:'assistant',stopReason:'stop'}]};
+    await memoryBlock(f,'Дальше');
+    if(signal==='files') {
+      for(const path of ['one','one','two']) await tool('edit',{path});
+      await f.handlers.agent_end(end,f.ctx);
+      expect(turns()).toHaveLength(0);
+      await memoryBlock(f,'да');
+      await tool('edit',{path:'three'});
+    } else if(signal==='phase') {
+      await tool('todo',{op:'done',task:'Design'},{phases:[{name:'Plan',tasks:[{content:'Design',status:'completed'}]},
+        {name:'Code',tasks:[{content:'Implement',status:'in_progress'}]}]});
+    } else if(signal==='recovery') {
+      await tool('bash',{command:'bun test'},{exitCode:1},true);
+      writeFileSync(join(f.dir,'code.ts'),'fixed');
+      await tool('edit',{path:'code.ts'});
+      await tool('bash',{command:'bun test'});
+    } else {
+      await f.handlers.message_end({message:{role:'assistant',content:'analysis '.repeat(700)}},f.ctx);
+    }
+    await f.handlers.agent_end({...end,willContinue:true},f.ctx);
+    expect(turns()).toHaveLength(0);
+    await f.handlers.agent_end(end,f.ctx);
+    expect(turns()).toHaveLength(1);
+    await f.handlers.agent_start({},f.ctx);await f.handlers.agent_end(end,f.ctx);
+    await memoryBlock(f,'ещё');
+    await f.handlers.agent_end(end,f.ctx);
+    expect(turns()).toHaveLength(1);
+  }finally{f.clean();}
+});
+
+test('usage reports delivered and subsequently reread project versions without starting a turn',async()=>{
+  const f=fixture();try {
+    const quote='Графический модуль Saturn.';
+    await memoryBlock(f,quote);
+    const tool=(p:unknown)=>f.tools.project_memory.execute('trace',p,null,null,f.ctx);
+    await tool({op:'commit',changes:[{id:'saturn',kind:'fact',text:quote,status:'active',expectedVersion:0,source:{origin:'user',quote}}]});
+    await memoryBlock(f,'Saturn');
+    await tool({op:'recall',id:'saturn'});
+    await f.commands.huimem.handler('usage',f.ctx);
+    const report=JSON.parse(f.notices.at(-1).content);
+    expect(report).toMatchObject({delivered:1,reread:1,stale:0});
+    expect(report.records[0]).toMatchObject({id:'saturn',version:1});
+    expect(f.notices.some(n=>n.customType==='huimem-learn')).toBe(false);
+  }finally{f.clean();}
+});
+
+test('automatic learning requires explicit opt-in, counts completed user requests, runs one packet and cannot feed itself',async()=>{
+  const f=fixture();try {
+    f.ctx.mode='tui';f.ctx.isIdle=()=>true;f.ctx.hasPendingMessages=()=>false;
+    const command=(args:string)=>f.commands.huimem.handler(args,f.ctx);
+    const end={messages:[{role:'assistant',stopReason:'stop'}]};
+    const work=async(prompt:string)=>{
+      await memoryBlock(f,prompt);
+      await f.handlers.message_end({message:{role:'assistant',content:'Done: '+prompt}},f.ctx);
+      await f.handlers.session_stop({},f.ctx);
+      await f.handlers.agent_end(end,f.ctx);
+    };
+    const sent=()=>f.notices.filter(n=>n.customType==='huimem-learn');
+    await command('auto all on');
+    for(let i=0;i<6;i++) await work(`Before opt-in ${i}`);
+    expect(sent()).toHaveLength(0);
+    const screens=scriptedUi(f,[starting('Automation'),starting('Auto learning:'),'2','Back',undefined]);
+    await command('');
+    expect(screens.some(screen=>screen.labels.some(l=>l.startsWith('Auto learning: ON')))).toBe(true);
+    await work('First real request');
+    await f.handlers.agent_end(end,f.ctx);
+    await f.handlers.before_agent_start({prompt:'Generated plan'},f.ctx);
+    await f.handlers.context({messages:[{role:'developer',content:'Generated plan'}]},f.ctx);
+    await f.handlers.agent_end(end,f.ctx);
+    await memoryBlock(f,'Second real request');
+    const call=(p:unknown)=>f.tools.project_memory.execute('test',p,null,null,f.ctx);
+    await call({op:'commit',changes:[],summary:'Continue normal user work.'});
+    await f.handlers.agent_end({...end,willContinue:true},f.ctx);
+    expect(sent()).toHaveLength(0);
+    await f.handlers.agent_end(end,f.ctx);
+    expect(sent()).toHaveLength(1);
+    expect(sent()[0].attribution).toBe('agent');
+    await f.handlers.agent_start({},f.ctx);
+    expect((await f.handlers.tool_call({toolName:'write',input:{path:'important.txt'}},f.ctx)).block).toBe(true);
+    const complete={op:'learn',action:'complete',outcome:'nothing-durable',summary:'No additional records needed.',id:'',records:[]};
+    expect((await call({...complete,scope:'session'})).isError).toBe(true);
+    const packet=await call({op:'learn',action:'next'});
+    const episode=packet.details.sources[0].id;
+    const saved=await call({op:'commit',summary:'Reviewed old exchanges.',changes:[{id:'reviewed',expectedVersion:0,
+      kind:'fact',status:'active',text:'Previous opt-in example',source:{origin:'episode',episode,quote:'Before opt-in 0'}}]});
+    expect(saved.details.saved).toBe(1);
+    const db=new MemoryStore(f.dir);
+    try {expect(db.latestCheckpoint()?.summary).toBe('Continue normal user work.');}finally{db.close();}
+    expect((await call({...complete,outcome:'recorded',records:[{id:'reviewed',version:1}]})).details.receipt.sources).toHaveLength(8);
+    await f.handlers.message_end({message:{role:'assistant',content:'Auto review generated feedback.'}},f.ctx);
+    await f.handlers.session_stop({},f.ctx);
+    await f.handlers.agent_end(end,f.ctx);
+    expect((await call({op:'learn'})).details).toMatchObject({reviewedBatches:1,pendingSources:8});
+    expect((await call(complete)).details.code).toBe('LEARN_INPUT');
+    await work('Another one');
+    expect(sent()).toHaveLength(1);
+    await work('Another two');
+    expect(sent()).toHaveLength(2);
+    await f.handlers.agent_start({},f.ctx);
+    await f.handlers.agent_end(end,f.ctx); // no complete: never retry on its own
+    await command('auto all off');await work('After off');await work('Still off');
+    expect(sent()).toHaveLength(2);
+    expect((await call({op:'learn'})).details.reviewedBatches).toBe(1);
+  }finally{f.clean();}
+});
+
+test('only an idle main dialogue may start automatic learning; invalid thresholds do not change the setting',async()=>{
+  const f=fixture();try {
+    const command=(args:string)=>f.commands.huimem.handler(args,f.ctx);
+    const work=async(prompt:string,stopReason='stop')=>{
+      await memoryBlock(f,prompt);
+      await f.handlers.agent_end({messages:[{role:'assistant',stopReason}]},f.ctx);
+    };
+    const turns=()=>f.notices.filter(n=>n.customType==='huimem-learn');
+    f.ctx.mode='tui';f.ctx.isIdle=()=>true;f.ctx.hasPendingMessages=()=>false;
+    await command('auto learn on 1');
+    for(const bad of ['0','2.3','-1','1x','1001','3 extra']) await command('auto learn on '+bad);
+    await command('learn status');
+    expect(JSON.parse(f.notices.at(-1).content).autoLearnEvery).toBe(1);
+    await work('Interrupted','aborted');await work('Provider failed','error');
+    f.ctx.agent={kind:'sub'};await work('Do not learn on a worker');f.ctx.agent={kind:'main'};
+    f.ctx.hasUI=false;await work('One-shot mode');f.ctx.hasUI=true;
+    f.ctx.hasPendingMessages=()=>true;await work('Queued work');f.ctx.hasPendingMessages=()=>false;
+    f.ctx.sessionModes={getState:()=>({plan:{status:'active'}})};await work('Plan');delete f.ctx.sessionModes;
+    f.omp.activeTools=['read'];await work('Tool hidden');f.omp.activeTools=['project_memory'];
+    await command('pause');await work('Paused');await command('resume');
+    await command('off');await work('Memory disabled');await command('on');
+    expect(turns()).toHaveLength(0);
+    await f.handlers.session_switch({},f.ctx);
+    await work('Eligible prompt');
+    expect(turns()).toHaveLength(1);
+    await f.handlers.agent_start({},f.ctx);await f.handlers.agent_end({},f.ctx);
+    await command('auto learn off');await work('Disabled');
+    expect(turns()).toHaveLength(1);
+  }finally{f.clean();}
+});
+
+test('a late curator cannot start a review over a new request or after an opt-out',async()=>{
+  const f=fixture();try {
+    f.ctx.mode='tui';f.ctx.isIdle=()=>true;
+    const end={messages:[{role:'assistant',stopReason:'stop'}]};
+    const side=Promise.withResolvers<{replyText:string}>();
+    f.ctx.runEphemeralTurn=()=>side.promise;
+    await f.commands.huimem.handler('auto learn on 1',f.ctx);
+    await memoryBlock(f,'Unsaved change');
+    await f.handlers.tool_result({toolName:'write',input:{path:'one.txt'},isError:false},f.ctx);
+    const proposed=noticeOf(f,'curator: proposed');
+    await f.handlers.session_stop({},f.ctx);await f.handlers.agent_end(end,f.ctx);
+    expect(f.notices.some(n=>n.customType==='huimem-learn')).toBe(false);
+    await memoryBlock(f,'New work takes priority');
+    await f.commands.huimem.handler('auto learn off',f.ctx);
+    side.resolve({replyText:JSON.stringify([{id:'first',kind:'fact',text:'Earlier note',quote:'Unsaved change'}])});
+    await proposed;
+    await f.handlers.agent_end(end,f.ctx);
+    expect(f.notices.some(n=>n.customType==='huimem-learn')).toBe(false);
+  }finally{f.clean();}
+});
+
+test('switching sessions discards the old curator reply and its queued automatic review',async()=>{
+  const f=fixture();try {
+    f.ctx.mode='tui';f.ctx.isIdle=()=>true;
+    const side=Promise.withResolvers<{replyText:string}>();
+    let started=false;
+    f.ctx.runEphemeralTurn=()=>{started=true;return side.promise;};
+    await f.commands.huimem.handler('auto learn on 1',f.ctx);
+    await memoryBlock(f,'Only in the previous session');
+    await f.handlers.tool_result({toolName:'write',input:{path:'one.txt'},isError:false},f.ctx);
+    await f.handlers.session_stop({},f.ctx);
+    expect(started).toBe(true);
+    await f.handlers.agent_end({messages:[{role:'assistant',stopReason:'stop'}]},f.ctx);
+    await f.handlers.session_switch({},f.ctx);
+    side.resolve({replyText:JSON.stringify([{id:'stale',kind:'fact',text:'Old note',quote:'Only in the previous session'}])});
+    await nextTurn();
+    const s=new MemoryStore(f.dir);
+    try {expect(s.current('auto:stale')).toBeFalsy();}finally{s.close();}
+    expect(f.notices.some(n=>n.customType==='huimem-learn')).toBe(false);
+  }finally{f.clean();}
+});
+
 // Автоматика выключается по частям в /huimem → Automation или /huimem auto, и выключенная часть
 // действительно молчит: ни строки в блоке, ни заметки к файлу, ни уведомления. Строка состояния —
 // нижняя панель OMP (ctx.ui.setStatus): записи, предложения куратора, состояние куратора.
@@ -2167,9 +2548,9 @@ test('automation parts switch off one by one and the status line shows records a
     f.ctx.ui.setStatus=(key:string,text:string|undefined)=>{status[key]=text;};
     await f.commands.huimem.handler('',f.ctx);
     const automation=screens.filter(x=>x.title.startsWith('Automation'));
-    expect(automation[0].labels).toEqual(['Curator: OFF','Work journal: OFF','File notes: OFF','Save reminders: OFF','Status line: OFF','Switch all automation ON','Back']);
+    expect(automation[0].labels).toContain('Auto learning: OFF');
+    expect(automation[1].labels).toContain('Auto learning: OFF');
     expect(automation[1].labels.slice(0,5)).toEqual(['Curator: ON','Work journal: ON','File notes: ON','Save reminders: ON','Status line: ON']);
-    expect(screens[0].labels).toContain('Automation: 0/5 on');
     expect(status.huimem).toBe('huimem 2 rec · 1 proposed · curator');
     // Включено: заметка к файлу, уведомление о несохранённом ходе, журнал следующему запуску.
     await f.commands.huimem.handler('auto curator off',f.ctx);

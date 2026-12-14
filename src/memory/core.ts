@@ -6,6 +6,7 @@ import { projectionStatus, stageProjection, syncProjection } from './projection'
 import { readSettings } from './settings';
 import { PLUGIN_VERSION } from './version';
 import { HistoryIndex, type HistoryIndexStatus } from './history-index';
+import { reviewDecisions, verdict } from './decisions';
 
 export type Source = { episode?: string; path?: string; hash?: string; quote: string; answers?: string };
 export type RetrievalCandidate = { id:string; version:number; stale:boolean; score:number; pinned:boolean; selectionBasis:string[]; reason:string; supersededVersions:number; scope?:'personal'|'session' };
@@ -14,14 +15,15 @@ export type RetrievalResult = { text:string; queryHash:string; budget:number|nul
 // при сохранении; поле отдельно от links, которые лишь проверяют существование ID.
 export type Dependency = { id: string; version?: number } | { path: string; hash?: string };
 export type Change = { id: string; kind: string; text: string; status: string; expectedVersion: number; authorityHash?: string; sourcePolicyHash?: string;
-  source: Source; rationale?: string; links?: string[]; dependsOn?: Dependency[]; when?: { paths: string[] } };
+  source: Source; rationale?: string; links?: string[]; dependsOn?: Dependency[]; when?: { paths: string[] };
+  topic?:string; reconsiderWhen?:string; exceptionTo?:string };
 export type CurrentRecord=Change & {version:number;freshness:string;staleReasons?:string[]};
 export type WorkTodo = { phase: string; done: number; total: number; current?: string };
 // Успешная проверка запуска и хеши файлов, изменённых им к её моменту (null — файл не читается).
 // recovered — код выхода той же команды, упавшей раньше в этом запуске: наблюдённое исправление.
-export type WorkCheck = { text: string; files: Record<string, string | null>; recovered?: number };
+export type WorkCheck = { text: string; files: Record<string, string | null>; recovered?: number; recoveredFiles?: string[] };
 // checkpoint — сводка этого запуска и хеши его файлов на момент её сохранения (см. pinCheckpointFiles).
-export type WorkLog = { todo?: WorkTodo; files: string[]; commands: { text: string; exitCode: number }[]; checks?: WorkCheck[];
+export type WorkLog = { todo?: WorkTodo; files: string[]; commands: { text: string; exitCode: number; edits?: string[] }[]; checks?: WorkCheck[];
   checkpoint?: { run: string; files: Record<string, string | null> } };
 type CachedRecord = { id:string; version:number; versionCount:number; serialized:string; data:Change;
   recordWords:string[]; quoteWords:string[]; pathWords:string[]; own:string[] };
@@ -87,6 +89,7 @@ export const normalizedRecordText = (text: string) => text.trim().replace(/\s+/g
 // Тот же ли это commit записи: всё, что пишет модель, без закреплённых кодом версий и хешей.
 function sameContent(stored: Change, next: Change): boolean {
   const key = (c: Change) => JSON.stringify([c.kind, c.status, c.text, c.rationale ?? null,
+    c.topic ?? null, c.reconsiderWhen ?? null, c.exceptionTo ?? null,
     c.source.episode ?? null, c.source.path ?? null, c.source.quote, c.source.answers ?? null,
     [...(c.links ?? [])].sort(), (c.dependsOn ?? []).map(d => 'id' in d ? 'id:' + d.id : 'path:' + d.path).sort(), c.when ?? null]);
   return key(stored) === key(next);
@@ -130,6 +133,22 @@ function sourceText(root: string, path: string) {
     throw new Error('SOURCE_DERIVED: generated memory and runtime are not independent evidence; use the original episode or file');
   if (statSync(full).size > 1024 * 1024) throw new Error('SOURCE: file exceeds 1 MiB');
   return readFileSync(full, 'utf8');
+}
+// OMP may present LF even on a CRLF checkout. Only recover a contiguous
+// original substring; neither the stored quote nor the file hash is normalized.
+function fileQuote(text:string, quote:string) {
+  if (!quote || typeof quote !== 'string') return;
+  if (text.includes(quote)) return quote;
+  if (!quote.includes('\n')) return;
+  const lf=quote.replaceAll('\r\n','\n');
+  let start=text.replaceAll('\r\n','\n').indexOf(lf);
+  if (start<0) return;
+  let end=start+lf.length;
+  for (let cr=text.indexOf('\r\n');cr>=0 && cr<end;cr=text.indexOf('\r\n',cr+2)) {
+    if (cr<start) start++;
+    end++;
+  }
+  return text.slice(start,end);
 }
 export class MemoryStore {
   db: Database;
@@ -302,13 +321,18 @@ export class MemoryStore {
       if (entry.file) {
         const file = clip(entry.file);
         log.files = [...log.files.filter(f => f !== file), file].slice(-MemoryStore.WORKLOG_LIMITS.files);
+        // Only edits between a failed command and its successful rerun belong to that recovery.
+        if(file===entry.file) for(const failure of log.commands) {
+          if(failure.edits) failure.edits=[...failure.edits.filter(f=>f!==file),file].slice(-MemoryStore.WORKLOG_LIMITS.files);
+        }
       }
       // Последний итог одной и той же команды заменяет прежний: прошедшая после провала проверка
       // снимает провал, упавшая после успеха — успех (идея MemTrace: verify/supersede).
       if (entry.command) {
         const text = clip(entry.command.text);
         if (log.checks) log.checks = log.checks.filter(c => c.text !== text);
-        log.commands = [...log.commands.filter(c => c.text !== text), { text, exitCode: entry.command.exitCode }]
+        log.commands = [...log.commands.filter(c => c.text !== text), { text, exitCode: entry.command.exitCode,
+          ...(text===entry.command.text && entry.command.exitCode!==0 ? {edits:[]} : {}) }]
           .slice(-MemoryStore.WORKLOG_LIMITS.commands);
       }
       if (entry.check !== undefined) {
@@ -316,9 +340,15 @@ export class MemoryStore {
         log.commands = log.commands.filter(c => c.text !== text);
         // Проверка до первой правки запуска ничего из его работы не подтверждает.
         if (log.files.length) {
-          const recovered = failure?.exitCode ?? log.checks?.find(c => c.text === text)?.recovered;
+          const files=Object.fromEntries(log.files.map(f => [f, this.fileHash(f)]));
+          // A redacted/truncated command is ambiguous. A second successful run cannot
+          // transfer a historical recovery to newly changed or unrelated files.
+          const prior=log.checks?.find(c=>c.text===text);
+          const recoveredFiles=text!==entry.check ? undefined : failure
+            ? failure.edits?.filter(f=>files[f]!=null)
+            : prior?.recoveredFiles?.filter(f=>files[f]!=null && files[f]===prior.files[f]);
           log.checks = [...(log.checks ?? []).filter(c => c.text !== text),
-            { text, files: Object.fromEntries(log.files.map(f => [f, this.fileHash(f)])), ...(recovered === undefined ? {} : { recovered }) }]
+            { text, files, ...(recoveredFiles?.length ? {recovered:failure?.exitCode ?? prior?.recovered,recoveredFiles} : {}) }]
             .slice(-MemoryStore.WORKLOG_LIMITS.checks);
         } else if (!failure && !entry.todo && !entry.file && !entry.command) return;
       }
@@ -349,6 +379,27 @@ export class MemoryStore {
     const row = this.db.query("SELECT detail FROM events WHERE run=? AND kind='worklog' ORDER BY seq DESC LIMIT 1").get(run) as {detail:string}|null;
     return row ? JSON.parse(row.detail) : null;
   }
+  // Bounded by the existing events ring. Read it once per request, without hashing unrelated files.
+  pastRecoveries(run:string) {
+    const found=new Map<string,{text:string;exit:number;hash:string}>();
+    const superseded=new Set<string>();
+    const rows=this.db.query<{detail:string},[string]>(`SELECT detail FROM events
+      WHERE kind='worklog' AND run<>? AND (instr(detail,'\"recoveredFiles\"') OR instr(detail,'\"exitCode\"')) ORDER BY seq DESC`);
+    for(const row of rows.iterate(run)) {
+      const log:WorkLog=JSON.parse(row.detail);
+      for(const command of log.commands) superseded.add(command.text);
+      for(const check of (log.checks ?? []).toReversed()) {
+        if(check.recovered===undefined || superseded.has(check.text)) continue;
+        for(const file of check.recoveredFiles ?? []) {
+          const key=process.platform==='win32' ? file.toLowerCase() : file;
+          const hash=check.files[file];
+          if(hash && !found.has(key)) found.set(key,{text:check.text,exit:check.recovered,hash});
+        }
+      }
+    }
+    return found;
+  }
+  recoveryChanged(path:string, checkedHash:string) {return this.fileHash(path)!==checkedHash;}
   // Какие файлы изменились после успешной проверки: хеш другой, файл пропал или впервые тронут после
   // неё. Пустой список — содержимое совпадает с проверенным, а не доказательство, что проверка верна.
   changedSinceCheck(log: WorkLog, check: WorkCheck): string[] {
@@ -476,8 +527,9 @@ export class MemoryStore {
   }
   fileSource(path: string, quote: string): Source {
     const text = sourceText(this.root, path);
-    if (!quote || !text.includes(quote) || scrub(quote) !== quote) throw new Error('SOURCE: invalid quote');
-    return { path, hash: hash(text), quote };
+    const exact = fileQuote(text, quote);
+    if (!exact || scrub(exact) !== exact) throw new Error('SOURCE: invalid quote');
+    return { path, hash: hash(text), quote: exact };
   }
   // ЗАМЕРЕНО 2026-10-19 на живом HUICAD (audit/huicad-after-0.6.7): op=evidence сверял цитату
   // только с файлом. Чтобы проверить цитаты записей против сохранённых сообщений, модель 17 раз
@@ -500,15 +552,17 @@ export class MemoryStore {
     if (!row) return { id, exists: false, detail: 'no such record' };
     const c = row.data, s = c.source;
     const base = { id, version: row.version, kind: c.kind, status: c.status, exists: true };
-    const accepted = c.kind === 'decision' && c.status === 'accepted';
+    const decided = verdict(c);
     if (s.episode) {
       const e = this.episode(s.episode);
       if (!e) return { ...base, source: 'episode', episode: s.episode, match: false, detail: 'episode missing from this project memory' };
       if (!e.text.includes(s.quote)) return { ...base, source: 'episode', episode: s.episode, role: e.role, match: false, detail: 'quote absent in that message' };
-      if (accepted && e.role !== 'user') return { ...base, source: 'episode', episode: s.episode, role: e.role, match: false,
-        detail: `accepted decision rests on a ${e.role} message` };
-      if (accepted && !s.quote.includes(c.rationale ?? '')) return { ...base, source: 'episode', episode: s.episode, role: e.role, match: false,
+      if (decided && e.role !== 'user') return { ...base, source: 'episode', episode: s.episode, role: e.role, match: false,
+        detail: `${c.status} decision rests on a ${e.role} message` };
+      if (decided && (!c.rationale?.trim() || !s.quote.includes(c.rationale))) return { ...base, source: 'episode', episode: s.episode, role: e.role, match: false,
         detail: 'rationale is not an exact excerpt of the quote' };
+      if (c.reconsiderWhen && !s.quote.includes(c.reconsiderWhen)) return { ...base, source:'episode', episode:s.episode, role:e.role, match:false,
+        detail:'reconsideration condition is not an exact excerpt of the quote' };
       return { ...base, source: 'episode', episode: s.episode, role: e.role, match: true, quoteCharacters: s.quote.length };
     }
     let text: string;
@@ -516,7 +570,7 @@ export class MemoryStore {
     catch { return { ...base, source: 'file', path: s.path, match: false, detail: 'source file is missing or unreadable' }; }
     if (hash(text) !== s.hash) return { ...base, source: 'file', path: s.path, match: false, detail: 'file changed since this record was saved' };
     if (!text.includes(s.quote)) return { ...base, source: 'file', path: s.path, match: false, detail: 'quote absent in that file' };
-    if (accepted) return { ...base, source: 'file', path: s.path, match: false, detail: 'accepted decision cannot rest on a file' };
+    if (decided) return { ...base, source: 'file', path: s.path, match: false, detail: `${c.status} decision cannot rest on a file` };
     return { ...base, source: 'file', path: s.path, match: true, quoteCharacters: s.quote.length };
   }
   // Предел пометки о пропущенных записях: имена ID полезны, но не вместо самих записей.
@@ -533,10 +587,10 @@ export class MemoryStore {
       ...(ids.length > checked.length ? { omitted: ids.length - checked.length } : {}),
       unconfirmed: checked.filter(r => !('match' in r) || !r.match).map(r => r.id), results: checked };
   }
-  current(id: string, authority?:()=>{hash:string;policyHash:string}): CurrentRecord | null {
+  current(id: string, authority?:()=>{hash:string;policyHash:string}, onBrokenPin?:(dependency:string)=>void): CurrentRecord | null {
     const row = this.latestRow(id);
     if (!row) return null;
-    const reasons = this.staleness(row.data, authority?.() ?? this.authority(), dep => this.latestRow(dep));
+    const reasons = this.staleness(row.data, authority?.() ?? this.authority(), dep => this.latestRow(dep), undefined, undefined, onBrokenPin);
     return { ...row.data, version: row.version, freshness: reasons.length ? 'STALE' : 'source unchanged or conversation',
       ...(reasons.length ? { staleReasons: reasons } : {}) };
   }
@@ -555,7 +609,7 @@ export class MemoryStore {
   }
   private staleness(c: Change, authority: { hash: string; policyHash: string },
     look: (id: string) => { version: number; data: Change } | null, trail = new Set<string>([c.id]),
-    fileHashes = new Map<string,string|null>()): string[] {
+    fileHashes = new Map<string,string|null>(), onBrokenPin?:(dependency:string)=>void): string[] {
     const reasons: string[] = [];
     if (Array.isArray(c.dependsOn)) {
       for (const d of c.dependsOn) {
@@ -570,10 +624,13 @@ export class MemoryStore {
         if (!dep) reasons.push(`${ref.id} is missing`);
         else if (dep.data.status === 'retired') reasons.push(`${ref.id} was retired in version ${dep.version}`);
         else if (dep.version !== ref.version) reasons.push(`${ref.id} changed: version ${ref.version} -> ${dep.version}`);
-        else if (!trail.has(ref.id)) {
-          const inner = this.staleness(dep.data, authority, look, new Set([...trail, ref.id]),fileHashes);
+        else {
+          if (trail.has(ref.id)) continue;
+          const inner = this.staleness(dep.data, authority, look, new Set([...trail, ref.id]),fileHashes,onBrokenPin);
           if (inner.length) reasons.push(`${ref.id} is STALE (${inner[0]})`);
+          continue;
         }
+        onBrokenPin?.(ref.id);
       }
     // ЗАМЕРЕНО дважды, 2026-10-19: правка документов .memory по ходу обычной работы помечала
     // STALE все записи без dependsOn, и единственным ответом было пересохранение С ТЕМ ЖЕ
@@ -634,15 +691,20 @@ export class MemoryStore {
     const authority = this.authority();
     return matches.map(m => ({ ...m, stale: this.current(m.id, () => authority)?.freshness === 'STALE' }));
   }
-  // Незавершённые задачи, чьё условие when.paths совпало с этим файлом: момент находит код, что
-  // делать — модель. Сделанные и снятые задачи не напоминают.
-  intentionsForPath(path: string, limit = 3) {
+  private matchingPaths(path:string, include:(c:Change)=>boolean, limit:number) {
     const fold = (value: string) => process.platform === 'win32' ? value.toLowerCase() : value;
     const target = fold(relative(this.root, resolve(this.root, path)).replaceAll('\\', '/'));
     if (!target || target.startsWith('../') || isAbsolute(target)) return [];
-    return this.snapshotRecords().filter(r => r.data.kind === 'task' && ['todo','doing','blocked'].includes(r.data.status)
+    return this.snapshotRecords().filter(r => include(r.data)
       && (r.data.when?.paths ?? []).some(p => new Bun.Glob(fold(p.replaceAll('\\', '/'))).match(target)))
-      .sort((a, b) => a.id.localeCompare(b.id)).slice(0, limit)
+      .sort((a, b) => a.id.localeCompare(b.id)).slice(0, limit);
+  }
+  decisionNotesForPath(path:string) {
+    return this.matchingPaths(path,c=>verdict(c) && (c.status==='rejected' || !!c.exceptionTo),3)
+      .map(r=>this.current(r.id)!);
+  }
+  intentionsForPath(path: string, limit = 3) {
+    return this.matchingPaths(path,c=>c.kind==='task' && ['todo','doing','blocked'].includes(c.status),limit)
       .map(r => ({ id: r.id, version: r.version, status: r.data.status, text: r.data.text }));
   }
   history(id: string) { return this.db.query('SELECT version,data,time FROM versions WHERE id=? ORDER BY version').all(id); }
@@ -883,17 +945,22 @@ export class MemoryStore {
     // в сводке чекпоинта, в §19 документа и строкой «[?] уточнить — вопрос 3 сообщения 42bc704f
     // без ответа» в DESIGN.md, — то есть ровно там, где правила велят прозе не доверять. Статуса
     // «ждёт ответа пользователя» у задачи тоже не было: blocked не говорит, чем заблокировано.
-    const statuses: Record<string, string[]> = { fact: ['active','proposed','retired'], decision: ['accepted','proposed','retired'],
+    const statuses: Record<string, string[]> = { fact: ['active','proposed','retired'], decision: ['accepted','rejected','proposed','retired'],
       procedure: ['active','proposed','retired'], navigation: ['active','proposed','retired'], task: ['todo','doing','done','blocked','retired'],
       question: ['open','answered','dropped','retired'] };
     if (!statuses[c.kind].includes(c.status)) throw new Error('INVALID_STATUS');
     if (!Number.isInteger(c.expectedVersion) || c.expectedVersion < 0) throw new Error('INVALID_VERSION');
     if (typeof c.text !== 'string' || !c.text.trim() || c.text.length > 3000) throw new Error('INVALID_TEXT');
     if (scrub(c.text) !== c.text || scrub(c.rationale ?? '') !== (c.rationale ?? '')) throw new Error('SECRET_PATTERN');
-    if (c.kind === 'decision' && (!c.rationale || c.rationale.length > 2000)) throw new Error('RATIONALE_REQUIRED');
+    if (c.kind === 'decision' && (!c.rationale?.trim() || c.rationale.length > 2000)) throw new Error('RATIONALE_REQUIRED');
+    if (c.topic!==undefined && (c.kind!=='decision' || !/^[a-zA-Z0-9_.:/-]{1,100}$/.test(c.topic))) throw new Error('INVALID_TOPIC');
+    if (c.exceptionTo!==undefined && (!verdict(c) || !c.when || !/^[a-zA-Z0-9_.:/-]{1,100}$/.test(c.exceptionTo) || c.exceptionTo===c.id))
+      throw new Error('INVALID_EXCEPTION');
     const s = c.source;
     if (!s || typeof s.quote !== 'string' || !s.quote.trim() || s.quote.length > 3000 || (!!s.episode === !!s.path)) throw new Error('SOURCE: exactly one source required');
     if (scrub(s.quote) !== s.quote) throw new Error('SECRET_PATTERN');
+    if(c.reconsiderWhen!==undefined && (c.status!=='rejected' || !c.reconsiderWhen.trim() || !s.quote.includes(c.reconsiderWhen)))
+      throw new Error('RECONSIDER_SOURCE_REQUIRED');
     if (s.episode) {
       const e = this.episode(s.episode);
       // ЗАМЕРЕНО 2026-10-19 на модели ai1: отказ предлагал только текущее сообщение, а слова,
@@ -901,8 +968,8 @@ export class MemoryStore {
       // сообщение и сослаться на него явно — назван не был, и минута ушла на то, чтобы дойти
       // до него самой. Тот же класс, что исправлен в 0.6.9 для вопросов.
       if (!e || !e.text.includes(s.quote)) throw new Error('SOURCE: quote absent in selected message. Copy an exact excerpt and do not paraphrase it: origin="user" quotes the CURRENT user message only. If the words are in an earlier message, find it with episodes query=<text> role=user and cite it as source={origin:"episode",episode:"<ID>",quote:"<exact words>"}.');
-      if (c.kind === 'decision' && c.status === 'accepted' && e.role !== 'user') throw new Error('USER_SOURCE_REQUIRED');
-      if (c.kind === 'decision' && c.status === 'accepted' && !s.quote.includes(c.rationale!)) throw new Error('RATIONALE_SOURCE_REQUIRED: rationale must be an exact excerpt of source.quote; put interpretation in text or mark the decision proposed');
+      if (verdict(c) && e.role !== 'user') throw new Error('USER_SOURCE_REQUIRED');
+      if (verdict(c) && !s.quote.includes(c.rationale!)) throw new Error('RATIONALE_SOURCE_REQUIRED: rationale must be an exact excerpt of source.quote; put interpretation in text or mark the decision proposed');
       if (e.role === 'assistant' && ['active','accepted'].includes(c.status)) throw new Error('SOURCE: assistant inference must be proposed');
       // answers — сообщение, на которое пользователь отвечал. Нумерованный ответ («2. Это
       // репозиторий») без вопроса не доказывает ничего, а вопрос задаёт ассистент, поэтому
@@ -918,16 +985,15 @@ export class MemoryStore {
       if (s.answers !== undefined) throw new Error('SOURCE: file evidence answers no question');
       const text = sourceText(this.root, s.path!);
       if (hash(text) !== s.hash || !text.includes(s.quote)) throw new Error('SOURCE: changed file or absent quote');
-      if (c.kind === 'decision' && c.status === 'accepted') throw new Error('USER_SOURCE_REQUIRED');
+      if (verdict(c)) throw new Error('USER_SOURCE_REQUIRED');
     }
     if (c.links && (!Array.isArray(c.links) || c.links.length > 20 || c.links.some(x => typeof x !== 'string'))) throw new Error('INVALID_LINKS');
-    // Условие отложенной задачи (Prospective Intention Store, arXiv 2609.01272): шаблоны путей, по
-    // которым код узнаёт момент; само действие решает модель. Только у задачи и только в проекте.
+    // Globs delimit reminders and the applicability of user decisions. They are not file evidence.
     if (c.when !== undefined) {
       const paths: unknown = (c.when as { paths?: unknown } | null)?.paths;
-      if (c.kind !== 'task' || !Array.isArray(paths) || !paths.length || paths.length > 5
+      if ((c.kind !== 'task' && !verdict(c)) || !Array.isArray(paths) || !paths.length || paths.length > 5
         || paths.some(p => typeof p !== 'string' || !p.trim() || p.length > 200 || isAbsolute(p) || /(^|[\\/])\.\.([\\/]|$)/.test(p)))
-        throw new Error('INVALID_WHEN: when={paths:[...]} belongs on a task: 1-5 project-relative globs such as src/db/*.ts, without .. or absolute paths');
+        throw new Error('INVALID_WHEN: use 1-5 project-relative globs on a task or user decision, without .. or absolute paths');
     }
     if (c.dependsOn !== undefined) {
       if (!Array.isArray(c.dependsOn) || c.dependsOn.length > 20) throw new Error('INVALID_DEPENDENCIES: dependsOn must be an array of at most 20 entries');
@@ -941,7 +1007,7 @@ export class MemoryStore {
   // изменений. scope.branch — ветка git на момент записи, только для диагностики: ветка не задача.
   // scope.checkpoint=false сохраняет записи без чекпоинта запуска: так пишет куратор, чтобы не
   // подменять следующий шаг, который агент сохранил или сохранит сам.
-  commit(run: string, changes: Change[], summary: string, scope: { task?: string; branch?: string | null; checkpoint?: false } = {}) {
+  commit(run: string, changes: Change[], summary: string, scope: { task?: string; branch?: string | null; checkpoint?: false; review?:boolean } = {}) {
     // Отказ должен говорить, ЧТО не так. Раньше все случаи давали одинаковый
     // INVALID_CHECKPOINT, и модель трижды повторяла один и тот же неверный вызов,
     // не понимая причины (замерено на живой сессии 2026-09-08). Проверку не
@@ -958,9 +1024,16 @@ export class MemoryStore {
     // содержимого — не конфликт: новой версии нет, запись названа в unchanged, сводка сохраняется.
     // Другое содержимое по устаревшей версии по-прежнему конфликт: чужое исправление не затирается.
     const unchanged: string[] = [];
+    let decisionReview:ReturnType<typeof reviewDecisions>|undefined;
     this.mutate(changes.length?'records':'metadata',()=>this.db.transaction(() => {
       const {hash:authorityHash,policyHash} = this.authority();
       if (new Set(changes.map(c => c.id)).size !== changes.length) throw new Error('DUPLICATE_ID');
+      let decisions=false;
+      // Pin the exception to the exact version of its rule, including on idempotent retries.
+      if(changes.some(c=>c.exceptionTo)) changes=changes.map(c=>{
+        if(!c.exceptionTo || (c.dependsOn!==undefined && !Array.isArray(c.dependsOn)) || c.dependsOn?.some(d=>d && 'id' in d && d.id===c.exceptionTo)) return c;
+        return {...c,dependsOn:[...(c.dependsOn ?? []),{id:c.exceptionTo}]};
+      });
       for (const c of changes) {
         this.validate(c);
         // Для версии и существования записи свежесть не нужна: latestRow не хеширует канонические файлы.
@@ -969,9 +1042,15 @@ export class MemoryStore {
           if (latest && version === c.expectedVersion + 1 && sameContent(latest.data, c)) { unchanged.push(c.id); continue; }
           throw new Error('VERSION_CONFLICT: ' + c.id);
         }
+        if(c.kind==='decision' || (latest && verdict(latest.data))) decisions=true;
         for (const link of c.links ?? []) if (!this.latestRow(link) && !changes.some(x => x.id === link)) throw new Error('MISSING_LINK');
       }
       const fresh = changes.filter(c => !unchanged.includes(c.id));
+      if(decisions) decisionReview=reviewDecisions(fresh,this.snapshotRecords(),(next,old)=>{
+        if(!next.source.episode || !old.source.episode) return false;
+        return !!this.db.query(`SELECT 1 FROM episodes n, episodes o WHERE n.id=? AND o.id=? AND n.role='user'
+          AND (n.time>o.time OR (n.time=o.time AND n.rowid>o.rowid))`).get(next.source.episode,old.source.episode);
+      },scope.review===true,normalizedRecordText);
       // Зависимости закрепляются на текущей версии записи или хеше файла. Переданные версия или хеш,
       // не совпавшие с текущими, отклоняются: запись не должна опираться на прочитанное раньше.
       const pin = (c: Change) => c.dependsOn?.map((d: any) => {
@@ -1011,7 +1090,8 @@ export class MemoryStore {
       if(fresh.length) stageProjection(this.db);
       this.probe();
     }).immediate());
-    return { saved: changes.length - unchanged.length, ...(unchanged.length ? { unchanged } : {}), checkpoint: run, projection: this.sync() };
+    return { saved: changes.length - unchanged.length, ...(unchanged.length ? { unchanged } : {}),
+      ...(decisionReview?.length ? {decisionReview} : {}), checkpoint: run, projection: this.sync() };
   }
   private snapshotRecords():CachedRecord[] {
     this.checkRevision();
@@ -1025,7 +1105,7 @@ export class MemoryStore {
         next.set(row.id,cached);return cached;
       }
       const data=JSON.parse(row.data) as Change;
-      const recordWords=words(data.text+' '+data.id+' '+(data.rationale ?? ''));
+      const recordWords=words(data.text+' '+data.id+' '+(data.rationale ?? '')+' '+(data.topic ?? ''));
       const quoteWords=words(data.source.quote);
       const pathWords=words([data.source.path ?? '',...(data.dependsOn ?? []).flatMap(d=>'path' in d?[d.path]:[]),...(data.when?.paths ?? [])].join(' '));
       const parsed={id:row.id,version:row.version,versionCount:row.versionCount,serialized:row.data,data,
@@ -1166,6 +1246,8 @@ export class MemoryStore {
         ...(related.has(r.c.id) ? { relation: related.get(r.c.id)![1] } : {}),
         ...(r.c.kind === 'decision' ? {
           sourceRole: r.c.source.episode ? this.episode(r.c.source.episode)?.role ?? 'unknown' : 'file',
+          topic:r.c.topic, exceptionTo:r.c.exceptionTo, reconsiderWhen:r.c.reconsiderWhen,
+          ...(r.c.status==='rejected' ? {warning:'User rejection: do not revive without a later user decision.'} : {}),
         } : { text: r.c.text }),
         ...(r.c.when ? { when: r.c.when } : {}),
         rationale: r.c.rationale, source, links: r.c.links, ...extra }) + '\n';
