@@ -1,3 +1,4 @@
+import { learningComplete, learningNext } from '../src/memory/learning';
 import { describe, expect, test } from 'bun:test';
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -356,6 +357,59 @@ describe('one source-to-knowledge learning lifecycle',()=>{
       expect((await f.ok({op:'learn',action:'status'})).reviewedBatches).toBe(0);
     } finally {await f.clean();}
   });
+  test.each(['before idle','after idle'])('history review does not demand work checkpoints (%s); real changes still do',async(order)=>{
+    const f=fixture();let running:Promise<void>|undefined;
+    try {
+      const warnings:string[]=[];
+      f.ctx.hasUI=true;f.ctx.ui={notify:(msg:string)=>warnings.push(msg)};
+      f.store.capture('past','user','Thanks for today.');
+      running=f.commands.huimem.handler('learn all',f.ctx);await f.turn.promise;
+      await f.handlers.agent_start({},f.ctx);
+      await f.handlers.tool_result({toolName:'todo',input:{op:'done',task:'Review'}},f.ctx);
+      await f.handlers.tool_result({toolName:'eval',input:{code:'console.log(1)'}},f.ctx);
+      await f.ok({op:'learn',action:'complete',outcome:'nothing-durable',summary:'No new information.',records:[]});
+      if(order==='before idle') await f.handlers.session_stop({},f.ctx);
+      await f.handlers.agent_end({messages:[{role:'assistant',stopReason:'stop'}]},f.ctx);
+      await running;
+      if(order==='after idle') await f.handlers.session_stop({},f.ctx);
+      expect(warnings.join(' ')).not.toContain('CHECKPOINT_MISSING');
+      expect(f.store.latestCheckpoint()).toBeFalsy();
+      await f.handlers.before_agent_start({prompt:'Edit the code.'},f.ctx);
+      await f.handlers.tool_result({toolName:'write',input:{path:'app.ts'}},f.ctx);
+      await f.handlers.session_stop({},f.ctx);
+      expect(warnings.join(' ')).toContain('CHECKPOINT_MISSING');
+    }finally{await f.clean();await running;}
+  });
+
+  test('only the current original packet survives context replacement and compaction; explicit Wiki limits still work',async()=>{
+    const f=fixture();let running:Promise<void>|undefined;
+    try {
+      for(let i=0;i<10;i++) fact(f.store,'topic-'+i,`Topic ${i}: user evidence.`);
+      const user={role:'user',content:'Human text, not the guide.'};
+      const previous={role:'custom',customType:'huimem-learn',content:'Older review data'};
+      const other={role:'custom',customType:'other',content:'Keep a different extension.'};
+      running=f.commands.huimem.handler('learn all 1',f.ctx);
+      const current={...await f.turn.promise,role:'custom'};
+      await f.handlers.agent_start({},f.ctx);
+      const context=async(messages:any[]) => (await f.handlers.context({messages},f.ctx)).messages;
+      const seen=await context([user,previous,other,current,current]);
+      expect(seen.filter((m:any)=>m.customType==='huimem-learn').map((m:any)=>m.content)).toEqual([current.content]);
+      expect(seen).toContainEqual(user);expect(seen).toContainEqual(other);
+      await f.handlers.auto_compaction_start({},f.ctx);
+      const restored=await context([{role:'custom',customType:'summary',content:'Summary only'}]);
+      expect(restored.find((m:any)=>m.customType==='huimem-learn')?.content).toBe(current.content);
+      const plan=await f.ok({op:'wiki',action:'plan'});
+      expect(plan).toMatchObject({counts:{uncovered:10},truncated:true});
+      expect(plan.uncovered.length).toBeGreaterThan(0);
+      expect(plan.uncovered.length).toBeLessThan(10);
+      expect((await f.ok({op:'wiki',action:'plan',limit:10})).uncovered).toHaveLength(10);
+      await f.handlers.agent_end({},f.ctx);await running;
+      await f.handlers.before_agent_start({prompt:user.content},f.ctx);
+      expect((await context([previous,current,user])).map((m:any)=>m.content)).not.toContain(current.content);
+      expect((await f.ok({op:'wiki',action:'plan'})).uncovered).toHaveLength(10);
+    }finally{await f.clean();await running;}
+  });
+
   test('preview counts the real queue; all N bounds new receipts; report attributes only this review’s writes',async()=>{
     const f=fixture();let running:Promise<void>|undefined;
     const command=(arg:string)=>f.commands.huimem.handler('learn '+arg,f.ctx);
@@ -383,6 +437,8 @@ describe('one source-to-knowledge learning lifecycle',()=>{
       const extra=f.nextTurn();f.settle();
       expect(await Promise.race([running,extra])).toBeUndefined();
       expect(f.messages.filter(m=>m.customType==='huimem-settings' && !m.excludeFromContext)).toEqual([]);
+      expect(f.messages.at(-1).content).toContain('Created 1 · updated 0 · reused 1');
+      expect(f.messages.at(-1).content).toContain('1 source(s) pending');
       await command('report');
       expect(output()).toMatchObject({reviewedBatches:1,created:1,updated:0,reused:1,nothingDurableBatches:0});
       await command('preview');
@@ -412,6 +468,69 @@ describe('one source-to-knowledge learning lifecycle',()=>{
     } finally {await f.clean();await running;}
   });
 
+  test('the run report identifies a corrected version and distinguishes filtered work reports from empty packets',async()=>{
+    const f=fixture();let running:Promise<void>|undefined;
+    try {
+      fact(f.store,'deadline','Deadline: 10 days.');
+      const quote='Deadline: 20 days.',episode=f.store.capture('later','user',quote);
+      running=f.commands.huimem.handler('learn all',f.ctx);await f.turn.promise;
+      await f.handlers.agent_start({},f.ctx);
+      const source={origin:'episode',episode,quote};
+      await f.ok({op:'commit',changes:[
+        {id:'deadline',expectedVersion:1,kind:'fact',status:'active',text:quote,source},
+        {id:'read-deadline',expectedVersion:0,kind:'task',status:'done',text:'Checked the deadline.',source},
+      ]});
+      await f.ok({op:'learn',action:'complete',outcome:'recorded',records:[{id:'deadline',version:2}],summary:'Corrected the deadline.'});
+      await f.handlers.agent_end({messages:[{role:'assistant',stopReason:'stop'}]},f.ctx);await running;
+      const summary=f.messages.at(-1).content;
+      expect(summary).toContain('updated 1');
+      expect(summary).toContain('deadline@2');
+      expect(summary).toContain('skipped work reports 1');
+      expect(summary).toContain('nothing durable 0');
+      await f.commands.huimem.handler('learn report',f.ctx);
+      expect(JSON.parse(f.messages.at(-1).content)).toMatchObject({updated:1,created:0,skippedReports:1,nothingDurableBatches:0,pendingSources:0});
+    } finally {await f.clean();await running;}
+  });
+
+  test('a concurrent prefix change stops all with a conflict report, without taking credit for another reviewer',async()=>{
+    const f=fixture();let running:Promise<void>|undefined;
+    try {
+      for(let i=0;i<18;i++) f.store.capture('past','user','Thanks '+i);
+      running=f.commands.huimem.handler('learn all',f.ctx);await f.turn.promise;
+      await f.handlers.agent_start({},f.ctx);
+      await f.ok({op:'learn',action:'complete',outcome:'nothing-durable',summary:'Acknowledgements.',records:[]});
+      learningComplete(f.store,{id:learningNext(f.store).id!,outcome:'nothing-durable',summary:'Second reviewer.',records:[]});
+      await f.handlers.agent_end({messages:[{role:'assistant',stopReason:'stop'}]},f.ctx);await running;
+      const summary=f.messages.at(-1).content;
+      expect(summary).toContain('LEARN_CONFLICT');
+      expect(summary).toContain('1 packet(s) reviewed');
+      expect(summary).toContain('2 source(s) pending');
+      expect(summary).toContain('conflict attempts 1');
+      expect((await f.ok({op:'learn'})).reviewedBatches).toBe(2);
+    } finally {await f.clean();await running;}
+  });
+
+  test('a stopped review separates writes without a receipt from confirmed totals and preserves work warnings',async()=>{
+    const f=fixture();let running:Promise<void>|undefined;
+    try {
+      const notices:string[]=[];
+      f.ctx.hasUI=true;f.ctx.ui={notify:(msg:string)=>notices.push(msg)};
+      const quote='Only plain text.',episode=f.store.capture('past','user',quote);
+      running=f.commands.huimem.handler('learn all',f.ctx);await f.turn.promise;
+      await f.handlers.agent_start({},f.ctx);
+      await f.ok({op:'commit',changes:[{id:'format',kind:'fact',status:'active',expectedVersion:0,text:quote,source:{origin:'episode',episode,quote}}]});
+      await f.handlers.tool_result({toolName:'edit',input:{path:'app.ts'}},f.ctx);
+      await f.handlers.agent_end({messages:[{role:'assistant',stopReason:'aborted'}]},f.ctx);await running;
+      await f.handlers.session_stop({},f.ctx);
+      expect(notices.join(' ')).toContain('CHECKPOINT_MISSING');
+      expect(f.messages.at(-1).content).toContain('writes without a receipt 1');
+      expect(f.messages.at(-1).content).toContain('1 source(s) pending');
+      expect(f.store.current('format')?.version).toBe(1);
+      await f.commands.huimem.handler('learn report',f.ctx);
+      expect(JSON.parse(f.messages.at(-1).content)).toMatchObject({created:0,reviewedBatches:0,pendingSources:1});
+    } finally {await f.clean();await running;}
+  });
+
   test('reviewing the backlog cannot roll a newer user decision back to an older source',async()=>{
     const f=fixture();let running:Promise<void>|undefined;
     try {
@@ -425,6 +544,14 @@ describe('one source-to-knowledge learning lifecycle',()=>{
         source:{origin:'episode',episode,quote:old}}]});
       expect(result.details.code).toBe('DECISION_CONFLICT');
       expect(f.store.current('service')).toMatchObject({version:1,text:recent});
+      await f.ok({op:'learn',action:'complete',outcome:'nothing-durable',records:[],summary:'The later decision already supersedes this one.'});
+      await f.handlers.agent_end({messages:[{role:'assistant',stopReason:'stop'}]},f.ctx);await running;
+      const summary=f.messages.at(-1);
+      expect(summary.excludeFromContext).toBe(true);
+      expect(summary.content).toContain('conflict attempts 1');
+      expect(summary.content).toContain('nothing durable 1');
+      await f.commands.huimem.handler('learn report',f.ctx);
+      expect(JSON.parse(f.messages.at(-1).content)).toMatchObject({reviewedBatches:1,conflictAttempts:1,unmeasuredConflictBatches:0,pendingSources:0});
     }finally{await f.clean();await running;}
   });
 
@@ -489,9 +616,13 @@ describe('one source-to-knowledge learning lifecycle',()=>{
       expect(last && last.content).not.toContain('moving tail');
       await f.handlers.agent_start({},f.ctx);
       expect((await f.ok(complete)).receipt.sources.map((x:{id:string})=>x.id)).toEqual(ids.slice(7));
-      await f.handlers.agent_end({},f.ctx);
+      await f.handlers.agent_end({messages:[{role:'assistant',stopReason:'stop'}]},f.ctx);
       await Promise.race([running,f.nextTurn()]);
       expect(sent()).toHaveLength(3);
+      expect(f.messages.at(-1).content).toContain('Initial queue complete');
+      expect(f.messages.at(-1).content).toContain('1 source(s) pending');
+      expect(f.messages.at(-1).content).toContain('nothing durable 3');
+      expect(f.messages.at(-1).content).toContain('conflict attempts 1');
       expect((await f.ok({op:'learn',action:'next'})).sources.map((x:{id:string})=>x.id)).toEqual([later]);
       expect((await f.call(complete)).details.code).toBe('LEARN_INPUT');
     } finally {idle.resolve();await f.clean();await running;}

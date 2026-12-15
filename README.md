@@ -9,7 +9,7 @@
 
 Keep project knowledge across sessions without a second model. Current facts live in readable files; evidence and revision history live in local SQLite. One OMP extension, no memory server, embeddings service, or separate memory model; the optional curator is one side request of the model your session already uses.
 
-> **v0.10.1 · OMP-only.** Runtime validation and its limits are recorded in [VALIDATION.md](docs/VALIDATION.md#release-0101). Upstream Pi is not supported. Memory makes context easier to recover and inspect; it does not eliminate hallucinations.
+> **v0.11.0 · OMP-only.** Runtime validation and its limits are recorded in [VALIDATION.md](docs/VALIDATION.md#release-0110). Upstream Pi is not supported. Memory makes context easier to recover and inspect; it does not eliminate hallucinations.
 
 ## Why use it?
 
@@ -22,6 +22,13 @@ For developers working with an AI agent who want to stop explaining the same pro
 - **Bounded context.** The extension supplies a memory block of up to 9,000 characters: the rules, a list of the canonical files, and the records that match the question. The agent reads full sources when it needs them.
 
 ## Install
+
+**New in v0.11.0.** `/huimem quality [id]` inspects proposals, overlaps and
+possible conflicts locally. `/huimem quality review <id>` explicitly asks the current
+session model for a tool-free second reading of the evidence. Neither command changes
+records. Learning now reports per-run outcomes, distinguishes blocked attempts from
+pending work, warns about a growing automatic queue and detects another plugin version
+stamping an open database. Old review packets are not replayed into the next prompt.
 
 **v0.10.1:** `/huimem on` and `/huimem init` include the automatic learning hint in the
 confirmation itself, so the terminal cannot replace it with the command result.
@@ -388,7 +395,7 @@ You need [OMP](https://github.com/can1357/oh-my-pi) with a configured main model
 **Legacy ADRs:** `/huimem adr-audit` lists ADRs without a basis section that can be moved into the contract, and writes nothing. `/huimem adr-audit apply` inserts the user's quote from the registry as the basis and keeps every original line under an "Interpretation [?]" heading, after a byte-exact backup to `.memory/adr-backup/`. A document is migrated only when exactly one accepted decision names it by path, its rationale is an exact excerpt of the quote, and the quote is re-checked at migration time against the stored message, which must exist and belong to the user; otherwise it is reported as `UNVERIFIED` and nothing is written. v0.5.0 skipped that last check: if you ran `apply` with it on an edited, merged or restored database, compare each migrated basis with the original message. Linked conversation decisions show STALE afterwards. In a preregistered 20-vs-20 test the migrated documents had no outright misattribution, but a reliability gain over unmigrated ones was not statistically proven.
 
 ```sh
-omp plugin install github:Clientik/omp-huimem#v0.10.1
+omp plugin install github:Clientik/omp-huimem#v0.11.0
 ```
 
 > [!IMPORTANT]
@@ -410,7 +417,7 @@ After `init`, ask the agent to use the `initmem` skill to map the actual code. D
 **Installation status:** installing from GitHub was tested end to end on Windows with OMP 18.1.5 and again with 18.11.0 — the plugin installed, registered, and ran across live sessions. Direct loading also works:
 
 ```sh
-git clone --branch v0.10.1 https://github.com/Clientik/omp-huimem.git
+git clone --branch v0.11.0 https://github.com/Clientik/omp-huimem.git
 # Run from your working project, using the cloned repository's absolute path:
 omp --extension /absolute/path/omp-huimem/dist/index.js
 ```

@@ -32,39 +32,60 @@ export type UsageReport = {
 type ReceiptRow = {run:string;channel:string;data:string};
 type ReceiptCandidate = {id?:unknown;version?:unknown;stale?:unknown;scope?:unknown;finalBlock?:unknown;reason?:unknown};
 
+function walkUsage(store:MemoryStore,visit:(run:string,channel:string,id:string,version:number,c:ReceiptCandidate)=>void) {
+  const runs=new Set<string>();
+  let evidence=0,receipts=0;
+  // seq order makes an explicit read before delivery ineligible. The suffix of
+  // run is the mutation generation, not a new user request.
+  const rows=store.db.query<ReceiptRow,[]>('SELECT run,channel,data FROM retrieval_receipts ORDER BY seq');
+  for(const row of rows.iterate()) {
+    receipts++;
+    const run=row.run.replace(/:\d+$/,'');
+    runs.add(run);
+    if(row.channel==='tool-search') continue;
+    const data:{candidates?:ReceiptCandidate[]}=JSON.parse(row.data);
+    for(const c of data.candidates ?? []) {
+      if(c.scope!==undefined && c.scope!=='project') continue;
+      if(row.channel==='tool-evidence') evidence++;
+      if(typeof c.id!=='string' || typeof c.version!=='number' || !Number.isInteger(c.version) || c.version<1) continue;
+      if(row.channel==='context' && c.finalBlock!=='complete' && c.finalBlock!=='quote-clipped') continue;
+      visit(run,row.channel,c.id,c.version,c);
+    }
+  }
+  return {runs,evidence,receipts};
+}
+
+// Unlike the bounded sample displayed by /usage, quality covers every current
+// version in the retained window, including direct reads without prior delivery.
+export function currentUsage(store:MemoryStore,versions:ReadonlyMap<string,number>) {
+  const byId=new Map<string,{delivered:boolean;explicitReads:number;evidenceChecks:number}>();
+  walkUsage(store,(_run,channel,id,version,c)=>{
+    if(versions.get(id)!==version) return;
+    const usage=byId.get(id) ?? {delivered:false,explicitReads:0,evidenceChecks:0};
+    if(channel==='context') usage.delivered=true;
+    else if(channel==='tool-id' && c.reason==='selected') usage.explicitReads++;
+    else if(channel==='tool-evidence') usage.evidenceChecks++;
+    byId.set(id,usage);
+  });
+  return byId;
+}
 
 export function usageReport(store: MemoryStore, limit: number = USAGE_RECORDS_LIMIT): UsageReport {
   return store.db.transaction(()=>{
     const units=new Map<string,UsageUnit>();
-    const runs=new Set<string>();
-    let evidence=0,receipts=0;
-    // seq order makes an explicit read before delivery ineligible. The suffix of
-    // run is the mutation generation, not a new user request.
-    const rows=store.db.query<ReceiptRow,[]>('SELECT run,channel,data FROM retrieval_receipts ORDER BY seq');
-    for(const row of rows.iterate()) {
-      receipts++;
-      const run=row.run.replace(/:\d+$/,'');
-      runs.add(run);
-      if(row.channel==='tool-search') continue;
-      const data:{candidates?:ReceiptCandidate[]}=JSON.parse(row.data);
-      for(const c of data.candidates ?? []) {
-        if(c.scope!==undefined && c.scope!=='project') continue;
-        if(row.channel==='tool-evidence') evidence++;
-        if(typeof c.id!=='string' || typeof c.version!=='number' || !Number.isInteger(c.version) || c.version<1) continue;
-        const key=`${run}\0${c.id}\0${c.version}`;
-        let unit=units.get(key);
-        if(row.channel==='context') {
-          if(c.finalBlock!=='complete' && c.finalBlock!=='quote-clipped') continue;
-          if(!unit) {
-            unit={run,id:c.id,version:c.version,deliveries:0,rereads:0,staleAtDelivery:false,currentVersion:null,superseded:false,evidenceChecks:0};
-            units.set(key,unit);
-          }
-          unit.deliveries++;
-          unit.staleAtDelivery ||= c.stale===true;
-        } else if(unit && row.channel==='tool-id' && c.reason==='selected') unit.rereads++;
-        else if(unit && row.channel==='tool-evidence') unit.evidenceChecks++;
-      }
-    }
+    const {runs,evidence,receipts}=walkUsage(store,(run,channel,id,version,c)=>{
+      const key=`${run}\0${id}\0${version}`;
+      let unit=units.get(key);
+      if(channel==='context') {
+        if(!unit) {
+          unit={run,id,version,deliveries:0,rereads:0,staleAtDelivery:false,currentVersion:null,superseded:false,evidenceChecks:0};
+          units.set(key,unit);
+        }
+        unit.deliveries++;
+        unit.staleAtDelivery ||= c.stale===true;
+      } else if(unit && channel==='tool-id' && c.reason==='selected') unit.rereads++;
+      else if(unit && channel==='tool-evidence') unit.evidenceChecks++;
+    });
     let reread=0,stale=0,superseded=0,missing=0;
     const latest=new Map<string,number|null>();
     const records:UsageUnit[]=[];

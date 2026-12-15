@@ -55,9 +55,25 @@ test('only the runtime attributes writes, replay never reclassifies a receipt, m
   s.capture('past','assistant','Goodbye.');learningComplete(s,{id:learningNext(s).id!,...skip},undefined,[]);
   const reader=new MemoryStore(s.root,{readOnly:true});
   try {
-    expect(learningReport(reader)).toMatchObject({reviewedBatches:5,recordedBatches:4,nothingDurableBatches:1,created:1,updated:1,reused:1,unmeasuredBatches:1});
+    expect(learningReport(reader)).toMatchObject({reviewedBatches:5,recordedBatches:4,nothingDurableBatches:1,created:1,updated:1,reused:1,unmeasuredBatches:1,
+      unmeasuredConflictBatches:5,pendingSources:0});
     expect(learningPreview(reader).pendingSources).toBe(0);
   } finally {reader.close();}
   s.db.query("UPDATE meta SET value='{}' WHERE key LIKE 'learning.v1.receipt:%'").run();
   expect(()=>learningReport(s)).toThrow('LEARN_STATE');
+}));
+
+test('a partial message is not a growing queue, a replay cannot shift the baseline, and a manual drain resets it',()=>fixture(s=>{
+  s.capture('past','user','x'.repeat(31000));
+  const auto={mode:'auto' as const,conflictAttempts:0};
+  const first={id:learningNext(s).id!,...skip};
+  learningComplete(s,first,undefined,[],auto);
+  expect(learningStatus(s)).toMatchObject({partialSource:true,autoLag:{previousPending:null,pending:1,delta:null}});
+  learningComplete(s,first,undefined,[],auto);
+  expect(learningStatus(s).autoLag?.delta).toBeNull();
+  learningComplete(s,{id:learningNext(s).id!,...skip},undefined,[],auto);
+  expect(learningStatus(s)).toMatchObject({partialSource:true,autoLag:{previousPending:1,pending:1,delta:0}});
+  learningComplete(s,{id:learningNext(s).id!,...skip},undefined,[],{mode:'all',conflictAttempts:1});
+  expect(learningStatus(s).autoLag).toBeUndefined();
+  expect(learningReport(s)).toMatchObject({conflictAttempts:1,pendingSources:0,unmeasuredConflictBatches:0});
 }));

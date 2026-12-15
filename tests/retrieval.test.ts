@@ -546,3 +546,27 @@ test('sparse relevance retains complementary facts of the same topic instead of 
     ...Array.from({length:8},(_,i)=>graphChange(s,`z-noise-${i}`,`Report export formatting rule ${i}.`))],'corpus');
   expect(rows(s.recall('Kafka timeout report',900)).map(r=>r.id)).toEqual(['a-deadline','b-cancel']);
 }));
+
+test('a flood of targeted proposals cannot push a matching refusal or current work out of automatic recall',()=>fixture(s=>{
+  const quote='Do not enable Redis.';
+  decide(s,'refusal',quote,quote,'rejected');
+  s.commit('work',[graphChange(s,'fix','Resolve the migration.',{kind:'task',status:'doing'}),
+    ...Array.from({length:12},(_,i)=>graphChange(s,`guess-${i}`,`Redis cache cluster slot ${i}`,{status:'proposed'}))],'Current task');
+  const query='Redis cache cluster slot';
+  const automatic=(budget:number,required:string[]=[])=>rows(s.recallDetailed(query,budget,required,s.authority(),{automatic:true}).text);
+  expect(automatic(1360).map(r=>r.id).slice(0,2)).toEqual(['refusal','fix']);
+  expect(automatic(12000).find(r=>r.id==='guess-1')?.status).toBe('proposed');
+  expect(automatic(5000,['guess-1'])[0].id).toBe('guess-1');
+  expect(rows(s.recall(query))[0].status).toBe('proposed');
+  expect(rows(s.recallDetailed('migration',5200,[],s.authority(),{automatic:true}).text).map(r=>r.id)).toEqual(['fix']);
+}));
+
+test('automatic expansion keeps the basis of a confirmed match when proposals match more terms',()=>fixture(s=>{
+  s.commit('graph',[graphChange(s,'basis','Offline requirements.'),
+    graphChange(s,'policy','Redis is not deployed.',{links:['basis']}),
+    ...Array.from({length:5},(_,i)=>graphChange(s,`guess-${i}`,`Redis cache clustering ${i}`,{status:'proposed'}))],'Sources');
+  const result=s.recallDetailed('Redis cache clustering',12000,[],s.authority(),{automatic:true});
+  expect(rows(result.text)[0].id).toBe('policy');
+  expect(result.candidates.find(c=>c.id==='basis')?.selectionBasis).toContain('related:links:policy');
+  expect(rows(s.recall('Redis cache clustering')).map(r=>r.id)).not.toContain('basis');
+}));

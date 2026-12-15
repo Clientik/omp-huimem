@@ -2309,6 +2309,96 @@ test('/huimem opens a settings screen in the terminal and applies choices throug
   } finally { f.clean(); }
 });
 
+test('a foreign stamp on a live handle warns once, not on normal upgrade, and does not consume another build’s notice',async()=>{
+  const f=fixture();try {
+    const other=new MemoryStore(f.dir);
+    try {
+      const stamp=(version:string,from:string)=>{
+        other.db.query("UPDATE meta SET value=? WHERE key='plugin'").run(version);
+        other.db.query("INSERT OR REPLACE INTO meta VALUES('upgradeFrom',?)").run(from);
+      };
+      const warnings=()=>f.levels.filter(n=>n.message.includes('MIXED_PLUGIN_VERSIONS'));
+      stamp('0.9.4','0.9.3');
+      expect(await memoryBlock(f,'After upgrade')).toContain('PLUGIN_UPGRADED');
+      expect(warnings()).toEqual([]);
+      stamp('0.9.4',PLUGIN_VERSION);
+      await f.handlers.session_stop({},f.ctx);
+      expect(warnings()).toHaveLength(1);
+      expect(warnings()[0].level).toBe('warning');
+      expect(warnings()[0].message).toContain('0.9.4');
+      expect(await memoryBlock(f,'Second turn')).not.toContain('PLUGIN_UPGRADED');
+      expect(warnings()).toHaveLength(1);
+      expect(other.writerVersion()).toBe('0.9.4');
+      await f.commands.huimem.handler('doctor',f.ctx);
+      expect(f.notices.at(-1).content).toContain('PLUGIN_DOWNGRADE');
+      other.clearUpgrade();
+      expect(other.db.query("SELECT value FROM meta WHERE key='upgradeFrom'").get()).toEqual({value:PLUGIN_VERSION});
+    } finally {other.close();}
+  }finally{f.clean();}
+});
+
+test('quality review compares the selected requirement and original without promoting the interpretation or starting learning',async()=>{
+  const f=fixture();try {
+    const quote='Только если кэш доступен, подождать 30 секунд.';
+    await memoryBlock(f,quote);
+    const text='Всегда ждать 60 секунд.';
+    const result=await f.tools.project_memory.execute('write',{op:'commit',changes:[{id:'delay',kind:'fact',status:'active',
+      expectedVersion:0,text,source:{origin:'user',quote}}]},null,null,f.ctx);
+    expect(result.details.saved).toBe(1);
+    const reader=new MemoryStore(f.dir,{readOnly:true});
+    try {
+      const before=reader.db.query('PRAGMA data_version').get();
+      const cmd=(arg:string)=>f.commands.huimem.handler(arg,f.ctx);
+      const prompts:any[]=[];
+      f.ctx.runEphemeralTurn=async(opts:any)=>{prompts.push(opts);return {replyText:'Различаются условие и число секунд.'};};
+      await cmd('quality delay');
+      expect(f.notices.at(-1).content).toContain('delay');
+      await cmd('quality review missing');
+      f.ctx.agent={kind:'sub'};await cmd('quality review delay');f.ctx.agent={kind:'main'};
+      expect(prompts).toEqual([]);
+      await cmd('quality review delay');
+      expect(prompts).toHaveLength(1);
+      expect(prompts[0].promptText).toContain(quote);
+      expect(prompts[0].promptText).toContain(text);
+      expect(prompts[0].tools).toBe(false);
+      expect(f.notices.at(-1)).toMatchObject({excludeFromContext:true,content:expect.stringContaining('Различаются условие')});
+      expect(reader.db.query('PRAGMA data_version').get()).toEqual(before);
+      expect(reader.current('delay')).toMatchObject({version:1,text});
+    }finally{reader.close();}
+  }finally{f.clean();}
+});
+
+test('growing Smart backlog is measured between confirmations, survives restart and never starts extra turns',async()=>{
+  const f=fixture();try {
+    f.ctx.mode='tui';f.ctx.isIdle=()=>true;
+    const cmd=(arg:string)=>f.commands.huimem.handler(arg,f.ctx);
+    const end={messages:[{role:'assistant',stopReason:'stop'}]};
+    const turns=()=>f.notices.filter(n=>n.customType==='huimem-learn');
+    const warnings=()=>f.levels.filter(n=>n.message.includes('AUTO_LEARN_LAG'));
+    await cmd('auto learn smart 5');
+    for(let i=0;i<2;i++) {
+      for(let j=0;j<5;j++) {
+        await memoryBlock(f,`Work ${i}.${j}`);
+        await f.handlers.message_end({message:{role:'assistant',content:`Checked ${i}.${j}`}},f.ctx);
+        await f.handlers.agent_end(end,f.ctx);
+      }
+      expect(turns()).toHaveLength(i+1);
+      await f.handlers.agent_start({},f.ctx);
+      const done=await f.tools.project_memory.execute('confirm',{op:'learn',action:'complete',outcome:'nothing-durable',
+        records:[],summary:'Checked routine messages.'},null,null,f.ctx);
+      expect(done.details.unchanged).toBe(false);
+      await f.handlers.agent_end(end,f.ctx);
+      expect(warnings()).toHaveLength(i);
+      expect(turns()).toHaveLength(i+1);
+      await f.handlers.session_switch({},f.ctx);
+    }
+    expect(warnings()[0].message).toContain('/huimem learn all');
+    await cmd('learn status');
+    expect(JSON.parse(f.notices.at(-1).content)).toMatchObject({pendingSources:4,autoLag:{previousPending:2,pending:4,delta:2}});
+    expect(turns()).toHaveLength(2);
+  } finally {f.clean();}
+});
+
 test('smart learning ignores chatter without dropping it, then reviews one packet at the work threshold',async()=>{
   const f=fixture();try {
     f.ctx.isIdle=()=>true;

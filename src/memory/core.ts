@@ -1149,8 +1149,10 @@ export class MemoryStore {
       // open — вопрос без ответа: он закреплён и идёт в одном ряду с текущей работой, иначе
       // «ждём ответа пользователя» снова осталось бы только в прозе.
       const pinned = (!options.automatic && c.status === 'accepted') || ['doing','blocked','todo','open'].includes(c.status);
-      // Обязательные; совпадения; текущая работа; todo; связанные основания; остальные.
-      const tier = requiredSet.has(c.id) ? 0 : score > 0 ? 1 : ['doing','blocked','open'].includes(c.status) ? 2 : c.status === 'todo' ? 3 : 5;
+      // Automatic suggestions follow matching established records and open work.
+      // An explicit search or a human-required ID keeps its original priority.
+      const tier = requiredSet.has(c.id) ? 0 : score > 0 ? (automatic && c.status==='proposed' ? 4 : 1)
+        : ['doing','blocked','open'].includes(c.status) ? 2 : c.status === 'todo' ? 3 : 6;
       return { c, version: row.version, stale, staleBecause, score, exactScore, matches, relevance:0, matchBasis, pinned, tier, supersededVersions:row.versionCount-1 };
     });
     // Sparse-ветка современных multi-view retrievers: различительные термины важнее
@@ -1172,12 +1174,12 @@ export class MemoryStore {
     const relate = (id: string, kind: string, seed: string, role: string) => {
       if (related.size >= 6) return;
       const neighbor = byId.get(id);
-      if (!neighbor || neighbor.c.status === 'retired' || neighbor.tier < 4 || related.has(id)) return;
+      if (!neighbor || neighbor.c.status === 'retired' || neighbor.tier < 5 || related.has(id)) return;
       related.set(id, [`related:${kind}:${seed}`, role]);
-      neighbor.tier = 4;
+      neighbor.tier = 5;
     };
     const ranked = (list: typeof records) => list.filter(r => r.score > 0 && r.c.status !== 'retired')
-      .sort((a,b) => b.relevance - a.relevance || b.score - a.score || a.c.id.localeCompare(b.c.id)).slice(0,3);
+      .sort((a,b) => Number(a.tier===4)-Number(b.tier===4) || b.relevance - a.relevance || b.score - a.score || a.c.id.localeCompare(b.c.id)).slice(0,3);
     // STALE-совпадение уже называет причину, но не текущее основание: его новая версия обычно не
     // разделяет слов с вопросом (MemDerive, arXiv 2610.25373: «ungathered»). Берутся только
     // изменившиеся зависимости-записи и раньше прочих связей; прочие рёбра STALE-записи не раскрываются.
@@ -1323,13 +1325,18 @@ export class MemoryStore {
   // Незавершённый переход: версия сменилась, но сводка изменений ещё не доставлена модели.
   pendingUpgrade(): { from: string; to: string } | null {
     try {
-      const row=this.db.query("SELECT value FROM meta WHERE key='upgradeFrom'").get() as any;
-      return row?.value ? { from: row.value as string, to: PLUGIN_VERSION } : null;
+      // Read both ends in a single snapshot. Another build can stamp this
+      // database after open; its transition is not an upgrade to our version.
+      return this.db.query<{from:string;to:string},[]>(`SELECT old.value AS "from", current.value AS "to"
+        FROM meta old, meta current WHERE old.key='upgradeFrom' AND current.key='plugin'`).get();
     } catch { return null; }
   }
   // Вызывается только после того, как сводка действительно попала в блок: иначе переход
   // потеряется молча, как это и происходило до 0.6.5.
-  clearUpgrade() { this.mutate('metadata',()=>this.db.query("DELETE FROM meta WHERE key='upgradeFrom'").run()); }
+  clearUpgrade() {
+    this.mutate('metadata',()=>this.db.query(`DELETE FROM meta WHERE key='upgradeFrom'
+      AND (SELECT value FROM meta WHERE key='plugin')=?`).run(PLUGIN_VERSION));
+  }
   status() {
     return { records: (this.db.query('SELECT COUNT(DISTINCT id) n FROM versions').get() as any).n,
       episodes: (this.db.query('SELECT COUNT(*) n FROM episodes').get() as any).n,

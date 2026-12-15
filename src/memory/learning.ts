@@ -10,11 +10,13 @@ const MAX_CHARACTERS=12000, MAX_SOURCES=8, CONTEXT_BEFORE=400;
 const hash=(text:string)=>createHash('sha256').update(text).digest('hex');
 const fail=(code:string,detail:string):never=>{throw new Error(`${code}: ${detail}`);};
 type Cursor={position:number;id:string;offset:number;hash:string;complete:boolean};
-type State={schema:1;cursor:Cursor|null;reviewedBatches:number;lastPacket:string|null};
+type AutoLag={previousPending:number|null;pending:number};
+type State={schema:1;cursor:Cursor|null;reviewedBatches:number;lastPacket:string|null;autoLag?:AutoLag};
+type ReviewAudit={mode:'one'|'all'|'auto';conflictAttempts:number;skippedReports?:number};
 export type LearningSource={id:string;role:'user'|'assistant';time:string;offset:number;endOffset:number;length:number;hash:string;text:string;contextBefore:string};
 export type LearningPacket={id:string|null;sources:LearningSource[];characters:number;characterLimit:number;sourceLimit:number;coverageIsNotEvidence:true};
 type WriteCounts={created:number;updated:number;reused:number};
-export type LearningReceipt={id:string;time:string;outcome:'recorded'|'nothing-durable';summary:string;records:WikiRecordRef[];sources:Omit<LearningSource,'text'|'contextBefore'>[];inputHash:string;writes?:WriteCounts};
+export type LearningReceipt={id:string;time:string;outcome:'recorded'|'nothing-durable';summary:string;records:WikiRecordRef[];sources:Omit<LearningSource,'text'|'contextBefore'>[];inputHash:string;writes?:WriteCounts;conflictAttempts?:number;skippedReports?:number};
 export type LearningCompletion={id:string;outcome:'recorded'|'nothing-durable';summary:string;records?:WikiRecordRef[]};
 const nonnegative=(value:unknown):value is number=>typeof value==='number' && Number.isSafeInteger(value) && value>=0;
 const digestPattern=/^[a-f0-9]{64}$/;
@@ -35,6 +37,8 @@ function isReceipt(value:unknown):value is LearningReceipt {
   return object(value) && typeof value.id==='string' && typeof value.time==='string' && (value.outcome==='recorded' || value.outcome==='nothing-durable')
     && typeof value.summary==='string' && typeof value.inputHash==='string' && digestPattern.test(value.inputHash)
     && Array.isArray(value.sources) && value.sources.every(isSourceRef) && Array.isArray(value.records) && value.records.every(isRef)
+    && (value.conflictAttempts===undefined || nonnegative(value.conflictAttempts))
+    && (value.skippedReports===undefined || nonnegative(value.skippedReports))
     && (value.writes===undefined || (object(value.writes) && nonnegative(value.writes.created) && nonnegative(value.writes.updated)
       && nonnegative(value.writes.reused) && value.writes.reused<=value.records.length));
 }
@@ -48,7 +52,14 @@ function readState(store:MemoryStore):State {
     return fail('LEARN_STATE','unsupported or damaged learning metadata; preserve it for inspection');
   const cursor=state.cursor;
   if(cursor!==null && !isCursor(cursor)) return fail('LEARN_STATE','damaged learning cursor; do not reset it to skip sources');
-  return {schema:1,cursor,reviewedBatches:state.reviewedBatches,lastPacket:state.lastPacket};
+  const result:State={schema:1,cursor,reviewedBatches:state.reviewedBatches,lastPacket:state.lastPacket};
+  const lag=state.autoLag;
+  if(lag!==undefined) {
+    if(!object(lag) || !nonnegative(lag.pending) || !(lag.previousPending===null || nonnegative(lag.previousPending)))
+      return fail('LEARN_STATE','invalid automatic review counters');
+    result.autoLag={pending:lag.pending,previousPending:lag.previousPending};
+  }
+  return result;
 }
 function anchor(store:MemoryStore,cursor:Cursor|null,checkText:boolean) {
   if(!cursor) return;
@@ -110,13 +121,19 @@ function packet(store:MemoryStore,through?:{position:number;offset:number}) {
   const id=sources.length ? `learn1:${after!.position}:${after!.offset}:${fingerprint}` : null;
   return {state,after,view:{id,sources,characters,characterLimit:MAX_CHARACTERS,sourceLimit:MAX_SOURCES,coverageIsNotEvidence:true as const}};
 }
-export function learningStatus(store:MemoryStore) {
-  const state=readState(store), cursor=state.cursor;
-  anchor(store,cursor,false);
+function pendingSources(store:MemoryStore,cursor:Cursor|null) {
   // COUNT always returns one numeric row for this fixed aggregate.
   const count=store.db.query('SELECT COUNT(*) n FROM episodes WHERE rowid>?').get(cursor?.position ?? 0) as {n:number};
-  const pending=count.n+(cursor && !cursor.complete ? 1 : 0);
-  return {pendingSources:pending,partialSource:!!cursor && !cursor.complete,reviewedBatches:state.reviewedBatches,lastPacket:state.lastPacket,coverageIsNotEvidence:true as const};
+  return count.n+(cursor && !cursor.complete ? 1 : 0);
+}
+function backlog(store:MemoryStore,{cursor,autoLag}:State) {
+  return {pendingSources:pendingSources(store,cursor),partialSource:!!cursor && !cursor.complete,
+    ...(autoLag ? {autoLag:{...autoLag,delta:autoLag.previousPending===null ? null : autoLag.pending-autoLag.previousPending}} : {})};
+}
+export function learningStatus(store:MemoryStore) {
+  const state=readState(store);
+  anchor(store,state.cursor,false);
+  return {...backlog(store,state),reviewedBatches:state.reviewedBatches,lastPacket:state.lastPacket,coverageIsNotEvidence:true as const};
 }
 export function learningNext(store:MemoryStore) {return packet(store).view;}
 
@@ -187,6 +204,7 @@ export function learningReport(store:MemoryStore) {
     anchor(store,state.cursor,true);
     let reviewedBatches=0, recordedBatches=0, nothingDurableBatches=0, unmeasuredBatches=0;
     let created=0,updated=0,reused=0,characters=0;
+    let conflictAttempts=0,unmeasuredConflictBatches=0,skippedReports=0;
     const rows=store.db.prepare<{key:string;value:string},[string]>('SELECT key,value FROM meta WHERE key GLOB ?');
     try {
       for(const row of rows.iterate(RECEIPT_PREFIX+'*')) {
@@ -194,13 +212,17 @@ export function learningReport(store:MemoryStore) {
         reviewedBatches++;
         if(receipt.outcome==='recorded') recordedBatches++;else nothingDurableBatches++;
         for(const ref of receipt.sources) characters+=ref.endOffset-ref.offset;
+        if(receipt.conflictAttempts===undefined) unmeasuredConflictBatches++;
+        else conflictAttempts+=receipt.conflictAttempts;
+        skippedReports+=receipt.skippedReports ?? 0;
         if(!receipt.writes) {unmeasuredBatches++;continue;}
         created+=receipt.writes.created;updated+=receipt.writes.updated;reused+=receipt.writes.reused;
       }
     } finally {rows.finalize();}
     if(reviewedBatches!==state.reviewedBatches) fail('LEARN_STATE','receipt count disagrees with the learning cursor');
     return {reviewedBatches,recordedBatches,nothingDurableBatches,unmeasuredBatches,characters,created,updated,reused,
-      note:'Acknowledged packets only. Counts are versions written or existing versions cited in measured reviews. Coverage is not evidence.'};
+      conflictAttempts,unmeasuredConflictBatches,skippedReports,...backlog(store,state),
+      note:'Acknowledged packets only. Writes count versions, reuse counts existing versions cited. Conflict attempts were blocked before confirmation; not necessarily unresolved. Coverage is not evidence.'};
   }).deferred();
 }
 
@@ -218,7 +240,7 @@ function writeCounts(writes:readonly WikiRecordRef[],records:readonly WikiRecord
   const reused=records.reduce((n,ref)=>n+Number(!written.has(ref.id+'@'+ref.version)),0);
   return {created,updated:written.size-created,reused};
 }
-export function learningComplete(store:MemoryStore,input:LearningCompletion,signal?:AbortSignal,writes?:readonly WikiRecordRef[]) {
+export function learningComplete(store:MemoryStore,input:LearningCompletion,signal?:AbortSignal,writes?:readonly WikiRecordRef[],audit?:ReviewAudit) {
   const cancelled=()=>{if(signal?.aborted) fail('LEARN_ABORTED','the review was cancelled; coverage was not advanced');};
   cancelled();
   const through=boundary(input.id), refs=input.records ?? [];
@@ -249,8 +271,12 @@ export function learningComplete(store:MemoryStore,input:LearningCompletion,sign
     }
     const receipt:LearningReceipt={id:input.id,time:new Date().toISOString(),outcome:input.outcome,summary:input.summary,records,
       ...(writes ? {writes:writeCounts(writes,records)} : {}),
+      ...(audit ? {conflictAttempts:audit.conflictAttempts,skippedReports:audit.skippedReports ?? 0} : {}),
       sources:current.view.sources.map(({text:_,contextBefore:__,...source})=>source),inputHash};
     const state:State={schema:1,cursor:current.after,reviewedBatches:current.state.reviewedBatches+1,lastPacket:input.id};
+    // Measure the tail *after* successive automatic confirmations, including arrivals
+    // between turns. Manual catch-up (or a legacy writer) starts a new baseline.
+    if(audit?.mode==='auto') state.autoLag={previousPending:current.state.autoLag?.pending ?? null,pending:pendingSources(store,current.after)};
     cancelled();
     store.db.query('INSERT INTO meta(key,value) VALUES(?,?)').run(RECEIPT_PREFIX+input.id,JSON.stringify(receipt));
     store.db.query('INSERT OR REPLACE INTO meta(key,value) VALUES(?,?)').run(STATE_KEY,JSON.stringify(state));
