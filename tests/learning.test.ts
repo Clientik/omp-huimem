@@ -585,6 +585,9 @@ describe('one source-to-knowledge learning lifecycle',()=>{
     f.ctx.waitForIdle=()=>{if(++waits===2){draining.resolve();return idle.promise;}return nativeIdle();};
     let running:Promise<void>|undefined;
     try {
+      let footer='';
+      f.ctx.hasUI=true;f.ctx.mode='tui';
+      f.ctx.ui={notify(){},setStatus:(_:string,text:string)=>{footer=text;}};
       const original=f.store.capture('old','user','a'.repeat(12000)+' оставшаяся часть');
       const ids=Array.from({length:8},(_,n)=>f.store.capture('old','assistant',`Transient reply ${n}`));
       running=f.commands.huimem.handler('learn all',f.ctx);
@@ -596,6 +599,8 @@ describe('one source-to-knowledge learning lifecycle',()=>{
       await f.handlers.agent_start({},f.ctx);
       const receipt=(await f.ok(complete)).receipt;
       expect(receipt.sources).toMatchObject([{id:original,offset:0,endOffset:12000}]);
+      expect(footer).toContain('0/9 msg');
+      expect(footer).toContain('partial');
       await f.handlers.agent_end({willContinue:true},f.ctx);
       await f.handlers.message_end({message:{role:'assistant',stopReason:'stop',content:'Recovery prose'}},f.ctx);
       await f.handlers.agent_end({},f.ctx);
@@ -610,6 +615,7 @@ describe('one source-to-knowledge learning lifecycle',()=>{
       const next=(await f.ok(complete)).receipt;
       expect(next.sources[0]).toMatchObject({id:original,offset:12000});
       expect(next.sources.slice(1).map((x:{id:string})=>x.id)).toEqual(ids.slice(0,7));
+      expect(footer).toContain('8/9 msg');
       const third=f.nextTurn();await f.handlers.agent_end({messages:[{role:'assistant',stopReason:'stop'}]},f.ctx);
       const last=await Promise.race([third,running]);
       expect(last && last.content).toContain(ids[7]);
@@ -619,6 +625,9 @@ describe('one source-to-knowledge learning lifecycle',()=>{
       await f.handlers.agent_end({messages:[{role:'assistant',stopReason:'stop'}]},f.ctx);
       await Promise.race([running,f.nextTurn()]);
       expect(sent()).toHaveLength(3);
+      expect(footer).toContain('9/9 msg');
+      expect(footer).toContain('1 left');
+      expect(footer).toContain('0 saved');
       expect(f.messages.at(-1).content).toContain('Initial queue complete');
       expect(f.messages.at(-1).content).toContain('1 source(s) pending');
       expect(f.messages.at(-1).content).toContain('nothing durable 3');

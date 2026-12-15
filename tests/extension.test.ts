@@ -2030,6 +2030,7 @@ function fixture() {
   const omp: any = { thinking: 'high' as string | undefined, hasMethod: true, activeTools: undefined as string[] | undefined };
   const pi: any = { zod: chain, on: (n: string, fn: any) => handlers[n] = fn,
     registerTool: (t: any) => tools[t.name] = t,
+    registerTranscriptPresenter: (fn: any) => { omp.present = fn; },
     registerCommand: (n: string, d: any) => commands[n] = d,
     sendMessage: (m: any) => notices.push(m) };
   Object.defineProperty(pi, 'getThinkingLevel', { get: () => omp.hasMethod ? () => omp.thinking : undefined });
@@ -2365,6 +2366,110 @@ test('quality review compares the selected requirement and original without prom
       expect(reader.db.query('PRAGMA data_version').get()).toEqual(before);
       expect(reader.current('delay')).toMatchObject({version:1,text});
     }finally{reader.close();}
+  }finally{f.clean();}
+});
+
+test('automatic review stays in the footer; expanding shows the original result, failures stay visible',async()=>{
+  const f=fixture();try {
+    const {ctx,handlers,tools,omp}=f, tool=tools.project_memory;
+    let line='',tick:(()=>void)|undefined;
+    ctx.mode='tui';ctx.isIdle=()=>true;
+    ctx.ui.setStatus=(_:string,text?:string)=>{line=text ?? '';};
+    ctx.ui.theme={fg:(color:string,text:string)=>`<${color}>${text}</${color}>`};
+    ctx.setInterval=(cb:()=>void)=>{tick=cb;return cb;};
+    ctx.clearTimer=(cb:()=>void)=>{if(tick===cb) tick=undefined;};
+    const plain=()=>line.replace(/<\/?\w+>/g,'');
+    const end={messages:[{role:'assistant',stopReason:'stop'}]};
+    const quote='Use a local journal.';
+    await f.commands.huimem.handler('auto learn on 1',ctx);
+    await memoryBlock(f,quote);
+    await handlers.message_end({message:{role:'assistant',content:'Done.'}},ctx);
+    await handlers.tool_result({toolName:'edit',input:{path:'journal.ts'}},ctx);
+    await handlers.session_stop({},ctx);
+    expect(plain()).toContain('no checkpoint');
+    await handlers.agent_end(end,ctx);
+    await handlers.agent_start({},ctx);
+    expect(plain()).toContain('0/2 msg');
+    expect(plain()).toContain('0 saved');
+    expect(plain()).toContain('no checkpoint');
+    const before=plain();tick?.();
+    expect(plain()).not.toBe(before);
+    const execute=async (input:any)=>{
+      await handlers.tool_call({toolName:'project_memory',input},ctx);
+      const result=await tool.execute('test',input,null,null,ctx);
+      const drawn=await handlers.tool_result({toolName:'project_memory',input,...result},ctx);
+      const shown={...result,...drawn};
+      expect(shown.content).toEqual(result.content);
+      return {shown,data:result.details};
+    };
+    const input={op:'learn',action:'next'};
+    const {shown,data}=await execute(input);
+    const collapsed={expanded:false,isPartial:false};
+    expect(tool.renderCall(input,{...collapsed,isPartial:true},ctx.ui.theme)).toBeUndefined();
+    expect(tool.renderResult(shown,collapsed,ctx.ui.theme,input)).toBeUndefined();
+    expect(omp.present({type:'toolCall',toolName:'project_memory',result:shown})).toBe('hidden');
+    expect(omp.present({type:'toolCall',toolName:'edit',result:shown})).toBeUndefined();
+    const bad=await execute({op:'learn',action:'complete',outcome:'recorded',records:[]});
+    expect(tool.renderResult(bad.shown,collapsed,ctx.ui.theme,input)).toContain('LEARN_INPUT');
+    expect(omp.present({type:'toolCall',toolName:'project_memory',result:bad.shown,isError:true})).not.toBe('hidden');
+    expect(plain()).toContain('0/2 msg');
+    const change={id:'journal',kind:'fact',status:'active',text:quote,expectedVersion:0,
+      source:{origin:'episode',episode:data.sources[0].id,quote}};
+    await execute({op:'commit',changes:[change]});
+    await execute({op:'commit',changes:[change]});
+    expect(plain()).toContain('1 saved');
+    expect(plain()).toContain('0/2 msg');
+    await execute({op:'wiki',action:'plan'});
+    expect(plain()).toContain('wiki');
+    const ack={op:'learn',action:'complete',outcome:'recorded',records:[{id:'journal',version:1}],summary:'Checked journal.'};
+    await execute(ack);await execute(ack);
+    await handlers.agent_end(end,ctx);
+    expect(tick).toBeUndefined();
+    expect(plain()).toContain('2/2 msg');
+    expect(plain()).toContain('1 saved');
+    expect(line).toContain('<success>');
+    expect(f.levels.filter(l=>/CHECKPOINT_MISSING|reviewing one packet|huimem auto learn:/.test(l.message))).toEqual([]);
+    await memoryBlock(f,'Continue.');
+    expect(plain()).not.toContain('no checkpoint');
+    expect(plain()).not.toContain('2/2 msg');
+    expect(tool.renderResult(shown,collapsed,ctx.ui.theme,input)).toBeUndefined();
+    expect(tool.renderResult(shown,{...collapsed,expanded:true},ctx.ui.theme,input)).toContain(quote);
+    const ordinary=await execute({op:'recall',id:'journal'});
+    expect(tool.renderResult(ordinary.shown,collapsed,ctx.ui.theme,{op:'recall'})).toContain('recall');
+  }finally{f.clean();}
+});
+
+test('missing receipts stay visible, and turning off the footer stops animation without silencing review warnings',async()=>{
+  const f=fixture();try {
+    let line:string|undefined;
+    const frames=new Set<()=>void>();
+    const {ctx,handlers}=f;
+    ctx.mode='tui';ctx.isIdle=()=>true;
+    ctx.ui.setStatus=(_:string,text?:string)=>{line=text;};
+    ctx.setInterval=(cb:()=>void)=>{frames.add(cb);return cb;};
+    ctx.clearTimer=(cb:()=>void)=>frames.delete(cb);
+    const end={messages:[{role:'assistant',stopReason:'stop'}]};
+    const review=async(prompt:string)=>{
+      await memoryBlock(f,prompt);await handlers.agent_end(end,ctx);await handlers.agent_start({},ctx);
+    };
+    await f.commands.huimem.handler('auto learn on 1',ctx);
+    await review('First');
+    await handlers.agent_end(end,ctx);
+    expect(line).toContain('0/1 msg');
+    expect(line).not.toContain('✓');
+    expect(f.levels.some(x=>x.level==='warning' && x.message.includes('no new receipt'))).toBe(true);
+    await review('Second');
+    expect(frames.size).toBe(1);
+    await f.commands.huimem.handler('auto status off',ctx);
+    expect(frames.size).toBe(0);
+    expect(line).toBeUndefined();
+    await handlers.agent_end(end,ctx);
+    expect(line).toBeUndefined();
+    await f.commands.huimem.handler('auto status on',ctx);
+    await review('Third');
+    await handlers.session_switch({},ctx);
+    expect(frames.size).toBe(0);
+    expect(line).toBeUndefined();
   }finally{f.clean();}
 });
 

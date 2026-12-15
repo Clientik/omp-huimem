@@ -56,7 +56,7 @@ const AUTO: { name: string; key: AutoKey; label: string; cost: string }[] = [
   { name: 'journal', key: 'journal', label: 'Work journal', cost: 'Code records todo progress, changed files, failed commands and passed checks from tool calls; the next run sees them when no checkpoint was saved. No model calls.' },
   { name: 'files', key: 'fileNotes', label: 'File notes', cost: 'At first read/edit: linked records, tasks due, scoped decisions and prior check recoveries from the work journal. No model calls.' },
   { name: 'reminders', key: 'reminders', label: 'Save reminders', cost: 'CONTEXT_NEARLY_FULL in the block before compaction; CHECKPOINT_MISSING and LEARN_SUGGESTED notifications.' },
-  { name: 'status', key: 'statusLine', label: 'Status line', cost: 'Records, proposals waiting for you and curator state in the OMP footer.' },
+  { name: 'status', key: 'statusLine', label: 'Status line', cost: 'Records, proposals and review progress in the OMP footer. Ctrl+O expands review calls.' },
 ];
 const autoOn = (cfg: Settings, key: AutoKey) => key === 'curator' ? cfg.curator !== 'off' : cfg[key];
 const autoPatch = (key: AutoKey, on: boolean): Partial<Settings> => key === 'curator' ? { curator: on ? 'auto' : 'off' } : { [key]: on };
