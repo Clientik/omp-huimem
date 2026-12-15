@@ -9,7 +9,7 @@
 
 在不同会话之间保留项目知识，无需运行第二个模型。当前事实保存在可读文件中，证据和版本历史保存在本地 SQLite 中。只需一个 OMP 扩展，无需独立的记忆服务器、向量嵌入服务或单独的记忆模型；可选的整理器只是当前会话模型的一次旁路请求。
 
-> **v0.11.1。** 验证及其限制见 [VALIDATION.md](../VALIDATION.md#release-0111)。暂不支持原版 Pi。这个插件帮助恢复和检查上下文，但不能消除模型幻觉。
+> **v0.12.0。** 验证及其限制见 [VALIDATION.md](../VALIDATION.md#release-0120)。暂不支持原版 Pi。这个插件帮助恢复和检查上下文，但不能消除模型幻觉。
 
 ## 适合谁？
 
@@ -23,8 +23,10 @@
 
 ## 安装
 
-**v0.11.1 新增紧凑学习视图。** 终端状态行显示已整理消息数与初始队列总数、已保存的版本数、当前操作和剩余消息数。
-整理成功的工具调用不占用聊天区，按 `Ctrl+O` 可展开详情；错误仍然可见。`/huimem auto status off` 关闭状态行，不改变学习设置。
+**v0.12.0 新增可选的自适应学习。** `/huimem auto learn adaptive 5 3000000` 在队列增长时缩短间隔（5 → 2），并为当前 OMP 会话设置包含缓存的令牌预算。仅在每包启动前检查，正在处理的一包可能超出预算。`/huimem learn status` 显示用量、余额和暂停原因。原有模式不变。整理时缩短重复结果，直接返回已保存的版本，并区分存档中的用户原话和当前输入。`topic` 仅用于决策。
+
+**终端中的紧凑学习视图。** 终端状态行显示已整理消息数与初始队列总数、已保存的版本数、当前操作和剩余消息数。
+整理成功的工具调用不占用聊天区。可修正的提交错误和队列增长 (`lag +N`) 显示在状态行，未解决的错误和冲突仍会出现在聊天中。`Ctrl+O` 展开原始详情，`/huimem context` 查看近期诊断。`/huimem auto status off` 关闭状态行，不改变学习设置。
 
 **v0.11.0 新增记忆质量检查。** `/huimem quality [id]` 在本地查找待确认的建议、相似记录和潜在冲突。`/huimem quality review <id>` 请当前会话的模型对照原始证据检查记录的含义。两条命令都不会修改记录。每轮学习结束后会显示结果和剩余队列；自动学习跟不上新增消息或其他插件版本更改了已打开数据库的版本标记时，插件会发出提醒。下一轮不再重复发送以前的学习包。
 
@@ -328,7 +330,7 @@ Observational Memory 与 LLM Wiki 的取舍。不添加后台 observer/reflector
 **旧 ADR：** `/huimem adr-audit` 列出缺少「依据」部分、可迁移到约定结构的 ADR，不写入任何内容。`/huimem adr-audit apply` 将记录库中用户的原话写入依据部分，并把全部原始行保留在「解释 [?]」标题下，写入前先逐字节备份到 `.memory/adr-backup/`。只有当恰好一条已接受决策按路径明确指向该文档、其理由逐字包含在引文中，并且迁移时会再次将引文与已保存的消息核对（该消息必须存在且属于用户）时才会迁移；否则显示 `UNVERIFIED`，不写入任何内容。v0.5.0 缺少最后这项核对：如果你曾在被修改、合并或恢复过的数据库上用它执行 `apply`，请将每个迁移后的依据与原始消息逐一核对。迁移后，相关的对话决策会显示 STALE。在预先登记的 20 对 20 测试中，迁移后的文档没有出现明确的错误归因，但相对未迁移文档的可靠性提升在统计上未得到证明。
 
 ```sh
-omp plugin install github:Clientik/omp-huimem#v0.11.1
+omp plugin install github:Clientik/omp-huimem#v0.12.0
 ```
 
 > [!IMPORTANT]
@@ -349,7 +351,7 @@ omp plugin install github:Clientik/omp-huimem#v0.11.1
 **安装状态：** 已在 Windows + OMP 18.1.5 与 18.11.0 上完整验证 GitHub 安装流程——插件安装、注册并在实际会话中运行。直接加载同样可用：
 
 ```sh
-git clone --branch v0.11.1 https://github.com/Clientik/omp-huimem.git
+git clone --branch v0.12.0 https://github.com/Clientik/omp-huimem.git
 # 在工作项目中运行，使用克隆仓库的绝对路径：
 omp --extension /absolute/path/omp-huimem/dist/index.js
 ```

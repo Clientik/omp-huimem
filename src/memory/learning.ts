@@ -126,9 +126,15 @@ function pendingSources(store:MemoryStore,cursor:Cursor|null) {
   const count=store.db.query('SELECT COUNT(*) n FROM episodes WHERE rowid>?').get(cursor?.position ?? 0) as {n:number};
   return count.n+(cursor && !cursor.complete ? 1 : 0);
 }
+const lagDelta=(lag:AutoLag)=>lag.previousPending===null ? null : lag.pending-lag.previousPending;
+// The footer and launch gate only need the last two observations, not a queue scan.
+export function learningDelta(store:MemoryStore) {
+  const {autoLag}=readState(store);
+  return autoLag ? lagDelta(autoLag) : null;
+}
 function backlog(store:MemoryStore,{cursor,autoLag}:State) {
   return {pendingSources:pendingSources(store,cursor),partialSource:!!cursor && !cursor.complete,
-    ...(autoLag ? {autoLag:{...autoLag,delta:autoLag.previousPending===null ? null : autoLag.pending-autoLag.previousPending}} : {})};
+    ...(autoLag ? {autoLag:{...autoLag,delta:lagDelta(autoLag)}} : {})};
 }
 export function learningStatus(store:MemoryStore) {
   const state=readState(store);

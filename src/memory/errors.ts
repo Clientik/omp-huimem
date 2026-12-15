@@ -9,7 +9,7 @@ const FIXES: Record<string,string> = {
   MISSING_LINK: 'Recall each links ID. Use existing record IDs, or create the referenced records in the same commit; links are not file paths.',
   INVALID_STATUS: 'Use a status valid for the kind: fact/procedure/navigation = active, proposed, retired; decision = proposed, accepted, rejected, retired; task = todo, doing, done, blocked, retired.',
   DECISION_CONFLICT: 'Compare both original sources. Correct the existing ID with a later user decision, or use exceptionTo and narrower when.paths for a user-approved exception. A distinct requirement uses its own topic and may link the old ID. Do not retry under an alias.',
-  INVALID_TOPIC: 'Use topic only on decisions: one stable ASCII key per choice, with the same syntax as id.',
+  INVALID_TOPIC: 'Only kind="decision" may have a topic (one stable choice key, same syntax as id). For every other kind omit topic or use topic="" in strict schemas. Fix the whole batch; a validation error saved nothing.',
   INVALID_EXCEPTION: 'Reference a saved user decision with exceptionTo, a later exact user quote and narrower when.paths. Do not replace the base rule.',
   RECONSIDER_SOURCE_REQUIRED: 'Only a rejected decision may carry reconsiderWhen. Quote the exact condition from source.quote, or omit it.',
   INVALID_KIND: 'Use fact, decision, procedure, navigation, or task as kind.',

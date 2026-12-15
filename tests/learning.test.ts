@@ -341,6 +341,30 @@ describe('one source-to-knowledge learning lifecycle',()=>{
     } finally {await f.clean();}
   });
 
+  test('a user role inside a review packet still needs its exact episode address',async()=>{
+    const f=fixture();let running:Promise<void>|undefined;
+    try {
+      const quote='Keep the archive in JSON Lines.';
+      const episode=f.store.capture('original','user',quote);
+      running=f.commands.huimem.handler('learn',f.ctx);
+      await f.turn.promise;await f.handlers.agent_start({},f.ctx);
+      const change={id:'archive-format',kind:'decision',status:'accepted',rationale:quote,text:quote,expectedVersion:0};
+      const save=(source:object)=>f.call({op:'commit',changes:[{...change,source}]});
+      const refused=await save({origin:'user',quote});
+      expect(refused.details.code).toBe('USER_SOURCE_REQUIRED');
+      expect(refused.content[0].text).toContain('sources[].id');
+      expect(f.store.current(change.id)).toBeNull();
+      const source={origin:'episode',episode,quote};
+      await save(source);
+      const retry=await save(source);
+      expect(retry.details).toMatchObject({saved:0,unchanged:[change.id],versions:[{id:change.id,version:1}]});
+      expect(f.store.current(change.id)?.source).toMatchObject({episode,quote});
+      const ack=await f.ok({op:'learn',action:'complete',outcome:'recorded',records:retry.details.versions,summary:'Preserved the chosen format.'});
+      expect(ack.receipt.writes).toMatchObject({created:1,updated:0});
+      await f.handlers.agent_end({},f.ctx);await running;
+    }finally{await f.clean();await running;}
+  });
+
   test('a genuine user interruption resumes ordinary capture without advancing unfinished curation',async()=>{
     const f=fixture();try {
       const original=f.store.capture('old','user','Old source awaiting review.');
@@ -407,6 +431,49 @@ describe('one source-to-knowledge learning lifecycle',()=>{
       await f.handlers.before_agent_start({prompt:user.content},f.ctx);
       expect((await context([previous,current,user])).map((m:any)=>m.content)).not.toContain(current.content);
       expect((await f.ok({op:'wiki',action:'plan'})).uncovered).toHaveLength(10);
+    }finally{await f.clean();await running;}
+  });
+
+  test('review shows relevant records up front and shortens overlaps without masking new versions, staleness or compaction',async()=>{
+    const f=fixture();let running:Promise<void>|undefined;
+    try {
+      const original='Use quartz for the dashboard filter.';
+      fact(f.store,'filter',original);
+      writeFileSync(join(f.root,'design.txt'),'Light quartz background.');
+      f.store.commit('seed',[{id:'color',kind:'fact',status:'active',text:'Light quartz background.',expectedVersion:0,
+        source:f.store.fileSource('design.txt','Light quartz background.')}],'Source file');
+      running=f.commands.huimem.handler('learn',f.ctx);
+      const guide={...await f.turn.promise,role:'custom'};
+      await f.handlers.agent_start({},f.ctx);
+      const block=async()=> (await f.handlers.context({messages:[guide]},f.ctx)).messages.find((m:any)=>m.customType==='project-memory-context').content;
+      expect(await block()).toContain(original);
+      const search=(query:string)=>f.ok({op:'recall',query});
+      const rows=(s:string)=>s.split('\n').filter(l=>l.startsWith('{')).map(l=>JSON.parse(l));
+      const before=await search('quartz filter');
+      expect(before).toContain(original);
+      const overlap=await search('dashboard quartz');
+      expect(overlap.length).toBeLessThan(before.length);
+      expect(rows(overlap).find(r=>r.id==='filter')).toMatchObject({version:1,alreadyShown:true});
+      const batch=async()=> (await f.ok({op:'recall',id:'filter,color,unknown'})).records;
+      expect((await batch())[0].source.quote).toBe(original);
+      expect(await batch()).toMatchObject([{id:'filter',alreadyShown:true},{id:'color',alreadyShown:true},{id:'unknown',missing:true}]);
+      expect((await f.ok({op:'recall',id:'filter'})).source.quote).toBe(original);
+      const newer='Remove quartz from the filter.';
+      fact(f.store,'filter',newer,1);
+      writeFileSync(join(f.root,'design.txt'),'Dark background.');
+      const fresh=await batch();
+      expect(fresh[0]).toMatchObject({version:2,text:newer});
+      expect(fresh[1]).toMatchObject({freshness:'STALE',text:'Light quartz background.'});
+      const changed=await search('quartz');
+      expect(changed).toContain(newer);
+      expect(changed).toContain('STALE:');
+      await f.handlers.auto_compaction_start({},f.ctx);
+      await block();
+      expect(await search('quartz')).toContain(newer);
+      expect((await batch())[0].source.quote).toBe(newer);
+      await f.handlers.agent_end({},f.ctx);await running;
+      expect(await search('quartz')).toContain(newer);
+      expect((await batch())[0].source.quote).toBe(newer);
     }finally{await f.clean();await running;}
   });
 

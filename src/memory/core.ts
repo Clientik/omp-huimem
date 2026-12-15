@@ -7,6 +7,7 @@ import { readSettings } from './settings';
 import { PLUGIN_VERSION } from './version';
 import { HistoryIndex, type HistoryIndexStatus } from './history-index';
 import { reviewDecisions, verdict } from './decisions';
+import type { ReviewReads } from './review-reads';
 
 export type Source = { episode?: string; path?: string; hash?: string; quote: string; answers?: string };
 export type RetrievalCandidate = { id:string; version:number; stale:boolean; score:number; pinned:boolean; selectionBasis:string[]; reason:string; supersededVersions:number; scope?:'personal'|'session' };
@@ -471,11 +472,12 @@ export class MemoryStore {
     const r=this.db.query('SELECT run,channel,data,time FROM retrieval_receipts ORDER BY seq DESC LIMIT 1').get() as any;
     return r ? {run:r.run,channel:r.channel,time:r.time,...JSON.parse(r.data)} : null;
   }
-  recordIdRetrieval(run:string,id:string,record:(Change & {version:number;freshness:string})|null) {
-    this.recordRetrieval(run,'tool-id',{text:JSON.stringify(record),queryHash:hash(id),budget:null,
+  recordIdRetrieval(run:string,id:string,record:CurrentRecord|null,reference?:ReturnType<ReviewReads['reference']>) {
+    const reason=reference ? 'already-shown' : 'selected';
+    this.recordRetrieval(run,'tool-id',{text:JSON.stringify(reference ?? record),queryHash:hash(id),budget:null,
       candidates:record ? [{id:record.id,version:record.version,stale:record.freshness==='STALE',score:0,pinned:false,
-        selectionBasis:['explicit-id'],reason:'selected',supersededVersions:(this.db.query('SELECT COUNT(*) n FROM versions WHERE id=?').get(id) as any).n-1}] : [],
-      counts:record ? {selected:1} : {missing:1},totalCandidates:record ? 1 : 0,detailsOmitted:0});
+        selectionBasis:['explicit-id'],reason,supersededVersions:(this.db.query('SELECT COUNT(*) n FROM versions WHERE id=?').get(id) as any).n-1}] : [],
+      counts:record ? {[reason]:1} : {missing:1},totalCandidates:record ? 1 : 0,detailsOmitted:0});
   }
   // Сверка доказательств — тоже обращение к памяти, и она попадает в тот же журнал: иначе
   // проверка цитат остаётся невидимой, а именно её труднее всего восстановить потом.
@@ -953,7 +955,8 @@ export class MemoryStore {
     if (typeof c.text !== 'string' || !c.text.trim() || c.text.length > 3000) throw new Error('INVALID_TEXT');
     if (scrub(c.text) !== c.text || scrub(c.rationale ?? '') !== (c.rationale ?? '')) throw new Error('SECRET_PATTERN');
     if (c.kind === 'decision' && (!c.rationale?.trim() || c.rationale.length > 2000)) throw new Error('RATIONALE_REQUIRED');
-    if (c.topic!==undefined && (c.kind!=='decision' || !/^[a-zA-Z0-9_.:/-]{1,100}$/.test(c.topic))) throw new Error('INVALID_TOPIC');
+    if (c.topic!==undefined && (c.kind!=='decision' || !/^[a-zA-Z0-9_.:/-]{1,100}$/.test(c.topic)))
+      throw new Error(`INVALID_TOPIC: ${c.id} (${c.kind})`);
     if (c.exceptionTo!==undefined && (!verdict(c) || !c.when || !/^[a-zA-Z0-9_.:/-]{1,100}$/.test(c.exceptionTo) || c.exceptionTo===c.id))
       throw new Error('INVALID_EXCEPTION');
     const s = c.source;
@@ -1119,7 +1122,7 @@ export class MemoryStore {
   // required — явный список ID, заданный пользователем через /huimem require; модель его не меняет.
   // authority можно передать уже вычисленным за этот ход: хеш канонических файлов не пересчитывается повторно.
   recallDetailed(query: string, budget = 6000, required: string[] = [], authority: { hash: string; policyHash: string } = this.authority(),
-    options: {automatic?:boolean;scope?:'personal'|'session'} = {}): RetrievalResult {
+    options: {automatic?:boolean;scope?:'personal'|'session';review?:ReviewReads} = {}): RetrievalResult {
     budget = Math.max(0, Math.min(12000, budget));
     const rows=this.snapshotRecords();
     // ЗАМЕРЕНО 2026-09-14 (tests/memory-scenarios.ts, task-displacement): подстрочное совпадение
@@ -1266,7 +1269,8 @@ export class MemoryStore {
       // Обязательные записи вместе занимают не больше половины бюджета, чтобы не вытеснять
       // сведения по текущему вопросу. Если даже сокращённая запись не помещается, назвать пропуск.
       const inShare = (l: string) => out.length - header + l.length <= share;
-      let line = withNote(r, render(r, r.c.source));
+      const reference=options.review && !r.stale && r.tier!==0 && !related.has(r.c.id) && options.review.reference(r.c,r.version);
+      let line = reference ? JSON.stringify(reference)+'\n' : withNote(r, render(r, r.c.source));
       if (r.tier === 0 && !(fits(line) && inShare(line))) {
         // Обязательная запись не уходит целиком из-за длинной цитаты: показывается её точное
         // начало с явной пометкой, полная цитата — по ID. Начало цитаты остаётся дословным.
@@ -1285,8 +1289,8 @@ export class MemoryStore {
         reasons.set(r.c.id,'budget'); omitted=true; if (r.tier === 0) unseen.push(r.c.id);
         omittedList.push({id:r.c.id,status:r.c.status}); continue;
       }
-      reasons.set(r.c.id,'selected');
-      take(r, line);
+      if (reference) { reasons.set(r.c.id,'already-shown'); out+=line; }
+      else { reasons.set(r.c.id,'selected'); take(r, line); }
     }
     const notShown = [...unseen, ...inactive];
     // Рендер по зарезервированному месту, а не по listSpace: пометка не может выйти за резерв,

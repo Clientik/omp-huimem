@@ -19,12 +19,40 @@ export class MemoryFooter {
   private clearLine?: () => void;
   private stopClock?: () => void;
   private frame = 0;
+  private readonly issues = new Map<string,Set<string>>();
+  private report?: (message:string)=>void;
   checkpointMissing = false;
 
   get visible() { return !!this.redraw; }
   get reviewing() { return this.visible && !!this.progress && !this.progress.finished; }
 
+  // A rejected batch is atomic. A successful but unrelated operation, including
+  // a receipt, cannot clear its error. Retries may split it across commits.
+  defer(code:string, ids:string[], report:(message:string)=>void) {
+    const pending = this.issues.get(code) ?? new Set<string>();
+    for (const id of ids) pending.add(id);
+    this.issues.set(code,pending);
+    this.report=report;
+    this.redraw?.();
+  }
+  committed(ids:string[], corrected:(code:string)=>void) {
+    for (const [code,pending] of this.issues) {
+      for (const id of ids) pending.delete(id);
+      if (!pending.size) { this.issues.delete(code); corrected(code); }
+    }
+    if (!this.issues.size) this.report=undefined;
+  }
+  private flush() {
+    if (!this.issues.size) return;
+    const problems=Array.from(this.issues,([code,ids])=>`${code}: ${Array.from(ids).join(', ')}`);
+    this.issues.clear();
+    const report=this.report;
+    this.report=undefined;
+    report?.(`huimem: unresolved review commit (${problems.join('; ')}). Ctrl+O for details.`);
+  }
+
   begin(mode: Mode, packet: number, total: number) {
+    this.flush();
     if (packet === 1) this.progress = { mode, packet, total, done: 0, partial: false, saved: 0, stage: 'read' };
     else if (this.progress) {
       this.progress.packet = packet;
@@ -51,10 +79,12 @@ export class MemoryFooter {
     this.redraw?.();
   }
   finish(acknowledged: boolean, left: number) {
+    this.flush();
     if (this.progress) this.progress.finished = { acknowledged, left };
     this.stopClock?.();
   }
   nextRequest() {
+    this.flush();
     this.progress = undefined;
     this.checkpointMissing = false;
     this.stopClock?.();
@@ -65,17 +95,20 @@ export class MemoryFooter {
     this.hide();
   }
   hide() {
+    this.flush();
     this.stopClock?.();
     this.redraw = undefined;
     this.clearLine?.();
     this.clearLine = undefined;
   }
-  show(ctx: ExtensionContext, records: number, proposals: number, flags: string, idle: string) {
+  show(ctx: ExtensionContext, records: number, proposals: number, flags: string, idle: string, lag = 0, pause?: string) {
     const ui = ctx.ui;
     const tui = ctx.hasUI && ctx.mode === 'tui';
     const color = (tone: Tone, text: string) => tui && ui.theme?.fg ? ui.theme.fg(tone, text) : text;
     const brand = color('accent', 'huimem') + ' ';
     const counts = `${records} rec` + (proposals ? ' · ' + color('warning', `${proposals} proposed`) : '');
+    const alert = (lag > 0 ? ' · ' + color('warning', `lag +${lag}`) : '')
+      + (pause ? ' · ' + color('warning', `! ${pause}`) : '');
     const warnings = (tui && this.checkpointMissing ? ' · ' + color('warning', '! no checkpoint') : '')
       + (flags ? color('error', flags) : '');
     const p = tui ? this.progress : undefined;
@@ -90,13 +123,15 @@ export class MemoryFooter {
       }
     };
     const redraw = () => {
-      if (!p) body = counts + idle + warnings;
+      if (!p) body = counts + alert + idle + warnings;
       else {
         const state = p.finished ? (p.finished.acknowledged ? color('success', '✓') : color('warning', '!')) + ' ' : '';
         const coverage = p.total ? `${p.done}/${p.total} msg` + (p.partial ? ' partial' : '') : 'empty queue';
         const step = p.finished ? `${p.finished.left} left` : color('accent', p.stage);
-        body = `${state}${p.mode} #${p.packet} · ${coverage} · ` + color(p.saved ? 'success' : 'muted', `${p.saved} saved`)
-          + ` · ${step}${warnings} · ${counts}`;
+        const code = this.issues.keys().next().value;
+        const issue = code ? ' · ' + color('warning', `! ${code}`) : '';
+        body = `${state}${p.mode} #${p.packet}${issue} · ${coverage} · ` + color(p.saved ? 'success' : 'muted', `${p.saved} saved`)
+          + ` · ${step}${alert}${warnings} · ${counts}`;
       }
       paint();
     };
@@ -128,11 +163,11 @@ export function renderMemoryCall(input: Operation, options: DrawOptions) {
 export function renderMemoryResult(result: { content: readonly { type: string; text?: string }[]; details?: unknown; isError?: boolean },
     options: DrawOptions, _theme: unknown, input: Operation = {}) {
   if (options.expanded) return result.content.map(part => part.text ?? '').join('\n');
+  if (reviewResult(result.details)) return;
   if (result.isError) {
     const first = result.content[0]?.text?.split('\n', 1)[0] ?? 'Failed';
     return `Project memory · ${first.slice(0, 160)} · Ctrl+O`;
   }
-  if (reviewResult(result.details)) return;
   const scope = input.scope && input.scope !== 'project' ? ` · ${input.scope}` : '';
   return `Project memory${scope} · ${operation(input)} · Ctrl+O`;
 }

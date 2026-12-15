@@ -1,6 +1,7 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { AUTOMATION, AUTO_LEARN, LIMITS, REQUIRED_MAX, DOCUMENTS_MAX, documentPath, readSettings, writeSettings, SETTINGS_PATH, type Automation, type Settings } from '../memory/settings';
+import { AUTOMATION, AUTO_LEARN, LIMITS, REQUIRED_MAX, DOCUMENTS_MAX, documentPath, effectiveInterval, readSettings, writeSettings, SETTINGS_PATH, type Automation, type Settings } from '../memory/settings';
+import type { AdaptiveBudget } from '../memory/adaptive';
 import { apply, audit } from '../memory/adr-audit';
 import { initProject } from '../memory/starter';
 import { diagnoseMemory, formatDoctor } from '../memory/doctor';
@@ -34,6 +35,7 @@ export type CommandDeps = {
   setPersonalEnabled: (value: boolean) => Promise<void>;
   learn: (ctx: Parameters<CommandDeps['store']>[0], all: boolean, limit?:number) => Promise<string | undefined>;
   learnState: () => {review: string | null; packet: number | null; completedRequests: number};
+  adaptiveBudget: (ctx: any) => AdaptiveBudget;
   resetLearnCount: () => void;
   stopLearning: () => string;
   // Только чтение. Уровень размышления принадлежит OMP; память его показывает, но не меняет:
@@ -64,8 +66,9 @@ const autoPatch = (key: AutoKey, on: boolean): Partial<Settings> => key === 'cur
 if (AUTOMATION.some(key => !AUTO.some(a => a.key === key))) throw new Error('AUTO must list every automation setting');
 
 const LEARN_COST = 'One main-agent turn per packet. Enter N for every N requests; smart N ignores acknowledgements and may trigger earlier on 3 files, a completed phase, recovered check or 6000 characters. Off by default.';
-const LEARN_USAGE = `Usage: /huimem auto learn on [N] | smart [N] | off (N=${AUTO_LEARN.min}–${AUTO_LEARN.max}, default ${AUTO_LEARN.default}). ${LEARN_COST}`;
+const LEARN_USAGE = `Usage: /huimem auto learn on [N] | smart [N] | adaptive N TOKENS | off (N=${AUTO_LEARN.min}–${AUTO_LEARN.max}, default ${AUTO_LEARN.default}). ${LEARN_COST} Adaptive halves N on backlog growth. Session budget includes cache; checked before each packet, not a hard cap.`;
 function learnLabel(cfg: Settings) {
+  if(cfg.autoLearnTokenBudget) return `Auto learning: ADAPTIVE (smart ${cfg.autoLearnEvery}, ${cfg.autoLearnTokenBudget} tokens per live session, checked between packets)`;
   if(cfg.autoLearnSmart) return `Auto learning: SMART (${cfg.autoLearnEvery} substantial requests or work threshold)`;
   return cfg.autoLearnEvery ? `Auto learning: ON every ${cfg.autoLearnEvery} request(s)` : 'Auto learning: OFF';
 }
@@ -86,7 +89,7 @@ const HELP = [
   '  /huimem quality [id]    check proposal load, overlap and possible source conflicts locally; no changes',
   '  /huimem quality review <id>   ask the session model once to compare a record with its evidence, without tools or writes',
   '  /huimem learn stop   stop continuous review after the current packet (Esc interrupts the turn)',
-  `  /huimem auto learn on [N] | smart [N] | off    ${LEARN_COST} Default N=${AUTO_LEARN.default}.`,
+  `  /huimem auto learn on [N] | smart [N] | adaptive N TOKENS | off    ${LEARN_COST} Default N=${AUTO_LEARN.default}.`,
   '  /huimem curator on|off   side request of the session model that proposes missed records (default on)',
   '  /huimem auto [<name>|all on|off]   automation: ' + AUTO.map(a => a.name).join(', ') + '; all on never opts in to learning',
   '  /huimem learn status inspect the review backlog without a model turn',
@@ -184,8 +187,10 @@ export function registerSettingsCommand(pi: any, deps: CommandDeps) {
         if(value==='status') {
           if(!deps.deployed(ctx)) return say(deps.notEnabled);
           if(!deps.switchedOn(ctx)) return say('PROJECT_MEMORY_OFF: use /huimem on before inspecting learning.');
-          const {autoLearnEvery,autoLearnSmart}=readSettings(ctx.cwd);
-          return say(JSON.stringify({...learningStatus(deps.store(ctx)),...deps.learnState(),autoLearnEvery,autoLearnSmart},null,2));
+          const cfg=readSettings(ctx.cwd),progress=learningStatus(deps.store(ctx));
+          return say(JSON.stringify({...progress,...deps.learnState(),autoLearnEvery:cfg.autoLearnEvery,autoLearnSmart:cfg.autoLearnSmart,
+            effectiveInterval:effectiveInterval(cfg,progress.autoLag?.delta),
+            ...(cfg.autoLearnTokenBudget ? {adaptive:deps.adaptiveBudget(ctx).status(cfg.autoLearnTokenBudget)} : {})},null,2));
         }
         if(value==='stop') return say(deps.stopLearning());
         const all=value?.match(/^all(?: ([1-9]\d*))?$/);
@@ -233,7 +238,7 @@ export function registerSettingsCommand(pi: any, deps: CommandDeps) {
     // Вся автоматика одной подкомандой: показать, переключить одну часть или всё сразу.
     if (verb === 'auto') {
       if (!deps.deployed(ctx)) return say(deps.notEnabled);
-      const [name, state, interval, extra] = (value ?? '').split(/\s+/).filter(Boolean);
+      const [name, state, interval, tokens, extra] = (value ?? '').split(/\s+/).filter(Boolean);
       const cfg = readSettings(ctx.cwd);
       const list = (settings: Settings) => [...AUTO.map(a => `${a.name.padEnd(10)} ${autoOn(settings, a.key) ? 'ON ' : 'OFF'}  ${a.cost}`),
         `${learnLabel(settings)}. ${LEARN_COST}`].join('\n');
@@ -241,11 +246,14 @@ export function registerSettingsCommand(pi: any, deps: CommandDeps) {
       if (name==='learn') {
         if (!state) return say(`${learnLabel(cfg)}. ${LEARN_USAGE}`);
         if (deps.subagent(ctx)) return say('MAIN_AGENT_REQUIRED: change auto learning in the main session.');
-        if (extra || !['on','smart','off'].includes(state) || (state==='off' && interval)) return say(LEARN_USAGE);
+        const adaptive=state==='adaptive';
+        if (extra || !['on','smart','adaptive','off'].includes(state) || (state==='off' && interval)) return say(LEARN_USAGE);
         const n=interval===undefined ? AUTO_LEARN.default : Number(interval);
         if ((interval && !/^[1-9]\d*$/.test(interval)) || n>AUTO_LEARN.max) return say(LEARN_USAGE);
-        const saved=writeSettings(ctx.cwd,{autoLearnEvery:state==='off' ? 0 : n,autoLearnSmart:state==='smart'});
-        if(saved.autoLearnEvery!==cfg.autoLearnEvery || saved.autoLearnSmart!==cfg.autoLearnSmart) deps.resetLearnCount();
+        if (adaptive ? !interval || !tokens || !/^[1-9]\d*$/.test(tokens) || !Number.isSafeInteger(Number(tokens)) : !!tokens) return say(LEARN_USAGE);
+        const saved=writeSettings(ctx.cwd,{autoLearnEvery:state==='off' ? 0 : n,autoLearnSmart:state==='smart' || adaptive,
+          autoLearnTokenBudget:adaptive ? Number(tokens) : 0});
+        if(saved.autoLearnEvery!==cfg.autoLearnEvery || saved.autoLearnSmart!==cfg.autoLearnSmart || saved.autoLearnTokenBudget!==cfg.autoLearnTokenBudget) deps.resetLearnCount();
         deps.refreshStatus(ctx);
         return say(`${learnLabel(saved)}. ${LEARN_COST}`);
       }
@@ -657,10 +665,10 @@ export function registerSettingsCommand(pi: any, deps: CommandDeps) {
           async () => { await run('auto', `${a.name} ${autoOn(cfg, a.key) ? 'off' : 'on'}`, ctx, note); }] as MenuItem),
         [learnLabel(cfg), LEARN_COST, async () => {
           if(cfg.autoLearnEvery) {await run('auto','learn off',ctx,note);return;}
-          const value=await ctx.ui.input(`N or smart N (${AUTO_LEARN.min}–${AUTO_LEARN.max}, Enter = ${AUTO_LEARN.default})`,String(AUTO_LEARN.default));
+          const value=await ctx.ui.input(`N, smart N or adaptive N TOKENS (${AUTO_LEARN.min}–${AUTO_LEARN.max}, Enter = ${AUTO_LEARN.default})`,String(AUTO_LEARN.default));
           if(value!==undefined) {
             const input=value.trim();
-            await run('auto',/^smart(?:\s|$)/.test(input) ? `learn ${input}` : `learn on ${input}`,ctx,note);
+            await run('auto',/^(?:smart|adaptive)(?:\s|$)/.test(input) ? `learn ${input}` : `learn on ${input}`,ctx,note);
           }
         }],
         [all ? 'Switch all automation OFF' : 'Switch all automation ON',

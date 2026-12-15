@@ -6,7 +6,7 @@
 // прошлом ходу, и компакция могла перенести их в свою сводку. Без явной сводки изменений
 // модель продолжает работать по старым правилам, не зная, что они другие.
 // Соответствие package.json проверяет scripts/check-package.ts.
-export const PLUGIN_VERSION = '0.11.1';
+export const PLUGIN_VERSION = '0.12.0';
 
 // Одна строка на версию: только то, что меняет ПОВЕДЕНИЕ модели, уже видевшей прежний блок.
 // Не журнал изменений для человека — его место в README. Длина важна: строка попадает в блок.
@@ -36,6 +36,7 @@ export const UPGRADE_NOTES: Record<string, string> = {
   '0.10.1': 'the opt-in hint is part of the human activation reply; auto learning still requires explicit permission',
   '0.11.0': 'review only the current original packet; prior guides are not evidence. Review search and Wiki plans are compact: recall exact IDs or request a larger plan limit when needed. Similarity and usage do not authorize a merge, acceptance or reversal of a user decision',
   '0.11.1': 'during a supplied review use only project_memory. The terminal footer reports progress; skip running commentary. Saved versions do not acknowledge a packet: finish useful Wiki work and call learn complete once',
+  '0.12.0': 'in a review cite packet messages with origin="episode" and their full ID, even for user quotes. Only decisions take topic; otherwise omit it or use "". Repeated results may say alreadyShown; one exact ID returns full detail. Use commit.versions for Wiki and learn complete. Adaptive scheduling is human opt-in only',
 };
 
 // Сравнение версий по числовым частям: 0.6.10 новее 0.6.9, строковое сравнение этого не даёт.

@@ -29,6 +29,18 @@ export const AUTO_LEARN = { min: 1, max: 1000, default: 5 } as const;
 function autoLearnInterval(value: unknown): number {
   return typeof value === 'number' && Number.isInteger(value) && value >= AUTO_LEARN.min && value <= AUTO_LEARN.max ? value : 0;
 }
+function learningOptions(raw: { autoLearnEvery?: unknown; autoLearnSmart?: unknown; autoLearnTokenBudget?: unknown } | null) {
+  const every = autoLearnInterval(raw?.autoLearnEvery);
+  const budget = raw?.autoLearnTokenBudget === undefined ? 0 : raw.autoLearnTokenBudget;
+  // Never turn a malformed budget into unrestricted automatic reviews.
+  if (!every || typeof budget !== 'number' || !Number.isSafeInteger(budget) || budget < 0 ||
+      (budget > 0 && raw?.autoLearnSmart !== true))
+    return {autoLearnEvery:0, autoLearnSmart:false, autoLearnTokenBudget:0};
+  return {autoLearnEvery:every, autoLearnSmart:raw?.autoLearnSmart===true, autoLearnTokenBudget:budget};
+}
+export function effectiveInterval(cfg: Settings, delta: number | null | undefined) {
+  return cfg.autoLearnTokenBudget && (delta ?? 0)>0 ? Math.max(1,Math.floor(cfg.autoLearnEvery/2)) : cfg.autoLearnEvery;
+}
 // Автоматика, которая работает без вызова модели и без просьбы пользователя. Каждая часть
 // включена по умолчанию и выключается в /huimem → Automation, чтобы проект выбирал сам, сколько
 // автоматического текста и уведомлений ему нужно:
@@ -39,7 +51,8 @@ function autoLearnInterval(value: unknown): number {
 export const AUTOMATION = ['journal', 'fileNotes', 'reminders', 'statusLine'] as const;
 export type Automation = typeof AUTOMATION[number];
 export type Settings = { enabled: boolean; recallBudget: number; injectionLimit: number;
-  required: string[]; documents: string[]; subagentBlock: SubagentBlock; curator: Curator; autoLearnEvery: number; autoLearnSmart:boolean } & Record<Automation, boolean>;
+  required: string[]; documents: string[]; subagentBlock: SubagentBlock; curator: Curator;
+  autoLearnEvery: number; autoLearnSmart:boolean; autoLearnTokenBudget:number } & Record<Automation, boolean>;
 const automation = (raw: Partial<Record<Automation, unknown>> | undefined) =>
   Object.fromEntries(AUTOMATION.map(k => [k, raw?.[k] !== false])) as Record<Automation, boolean>;
 const curatorMode = (v: unknown): Curator => v === 'off' ? 'off' : 'auto';
@@ -89,7 +102,7 @@ function readRaw(root: string): Record<string, unknown> {
     return raw && typeof raw === 'object' && !Array.isArray(raw) ? raw as Record<string, unknown> : {};
   } catch { return {}; }
 }
-const KNOWN = ['enabled', 'recallBudget', 'injectionLimit', 'required', 'documents', 'subagentBlock', 'curator', 'autoLearnEvery', 'autoLearnSmart', ...AUTOMATION];
+const KNOWN = ['enabled', 'recallBudget', 'injectionLimit', 'required', 'documents', 'subagentBlock', 'curator', 'autoLearnEvery', 'autoLearnSmart', 'autoLearnTokenBudget', ...AUTOMATION];
 export function unknownKeys(root: string): Record<string, unknown> {
   return Object.fromEntries(Object.entries(readRaw(root)).filter(([k]) => !KNOWN.includes(k)));
 }
@@ -106,14 +119,13 @@ export function readSettings(root: string): Settings {
       documents: documentList(raw?.documents),
       subagentBlock: subagentBlock(raw?.subagentBlock),
       curator: curatorMode(raw?.curator),
-      autoLearnEvery: autoLearnInterval(raw?.autoLearnEvery),
-      autoLearnSmart: raw?.autoLearnSmart===true && !!autoLearnInterval(raw?.autoLearnEvery),
+      ...learningOptions(raw),
       ...automation(raw),
     };
   } catch {
     // Повреждённый или отсутствующий файл не должен ронять сессию: работаем на значениях
     // по умолчанию. Молчаливой подмены нет — /huimem показывает, что читается сейчас.
-    return { enabled: true, recallBudget: LIMITS.recallBudget.default, injectionLimit: LIMITS.injectionLimit.default, required: [], documents: [], subagentBlock: 'short', curator: 'auto', autoLearnEvery: 0, autoLearnSmart:false, ...automation(undefined) };
+    return { enabled: true, recallBudget: LIMITS.recallBudget.default, injectionLimit: LIMITS.injectionLimit.default, required: [], documents: [], subagentBlock: 'short', curator: 'auto', ...learningOptions(null), ...automation(undefined) };
   }
 }
 
@@ -127,8 +139,7 @@ export function writeSettings(root: string, next: Partial<Settings>): Settings {
     documents: documentList(merged.documents),
     subagentBlock: subagentBlock(merged.subagentBlock),
     curator: curatorMode(merged.curator),
-    autoLearnEvery: autoLearnInterval(merged.autoLearnEvery),
-    autoLearnSmart: merged.autoLearnSmart===true && !!autoLearnInterval(merged.autoLearnEvery),
+    ...learningOptions(merged),
     ...automation(merged),
   };
   // Известные поля перезаписываются проверенными значениями, чужие остаются нетронутыми.

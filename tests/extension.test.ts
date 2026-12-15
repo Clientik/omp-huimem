@@ -2439,6 +2439,80 @@ test('automatic review stays in the footer; expanding shows the original result,
   }finally{f.clean();}
 });
 
+test('a rejected batch stays atomic; only confirmed retries clear the footer diagnostic',async()=>{
+  const f=fixture();try {
+    const {ctx,handlers,commands,tools,omp}=f, tool=tools.project_memory;
+    let line='';
+    ctx.mode='tui';ctx.isIdle=()=>true;
+    ctx.ui.setStatus=(_:string,text?:string)=>{line=text ?? '';};
+    const end={messages:[{role:'assistant',stopReason:'stop'}]};
+    const cmd=(arg:string)=>commands.huimem.handler(arg,ctx);
+    const call=async(input:any)=>{
+      const result=await tool.execute('review',input,null,null,ctx);
+      return {...result,...await handlers.tool_result({toolName:'project_memory',input,...result},ctx)};
+    };
+    const quote='Keep the journal as plain text.';
+    await cmd('auto learn on 1');
+    await memoryBlock(f,quote);await handlers.agent_end(end,ctx);await handlers.agent_start({},ctx);
+    const episode=(await call({op:'learn',action:'next'})).details.data.sources[0].id;
+    const source={origin:'episode',episode,quote};
+    const choice={id:'journal-format',kind:'decision',topic:'format',status:'accepted',rationale:quote,text:quote,source,expectedVersion:0};
+    const path={id:'journal-location',kind:'navigation',topic:'journal-location',status:'active',text:quote,source,expectedVersion:0};
+    const bad=await call({op:'commit',changes:[choice,path]});
+    expect(bad.isError).toBe(true);
+    expect(bad.content[0].text).toContain('journal-location');
+    expect(bad.content[0].text).toContain('navigation');
+    expect(bad.content[0].text).toContain('topic=""');
+    expect(line).toContain('INVALID_TOPIC');
+    expect(tool.renderResult(bad,{expanded:false})).toBeUndefined();
+    expect(omp.present({type:'toolCall',toolName:'project_memory',isError:true,result:bad})).toBe('hidden');
+    expect(tool.renderResult(bad,{expanded:true})).toContain('INVALID_TOPIC');
+    expect((await call({op:'recall',id:choice.id})).details.data).toBeNull();
+    const saved=await call({op:'commit',changes:[choice]});
+    expect(saved.details.data.versions).toEqual([{id:choice.id,version:1}]);
+    expect(line).toContain('INVALID_TOPIC');
+    await call({op:'commit',changes:[{...path,topic:''}]});
+    expect(line).not.toContain('INVALID_TOPIC');
+    const conflict=await call({op:'commit',changes:[{...path,topic:'',text:'Another location.'}]});
+    expect(tool.renderResult(conflict,{expanded:false})).toContain('VERSION_CONFLICT');
+    await call({op:'learn',action:'complete',outcome:'recorded',records:[{id:choice.id,version:1},{id:path.id,version:1}],summary:'Checked the journal.'});
+    await handlers.agent_end(end,ctx);
+    expect(f.levels.some(x=>x.message.includes('INVALID_TOPIC'))).toBe(false);
+    await cmd('context');
+    expect(f.notices.at(-1).content).toContain('review-corrected');
+    expect(f.notices.at(-1).content).toContain('INVALID_TOPIC');
+    expect(tool.renderResult(bad,{expanded:false})).toBeUndefined();
+    const ordinary=await call({op:'commit',changes:[path]});
+    expect(tool.renderResult(ordinary,{expanded:false})).toContain('INVALID_TOPIC');
+  }finally{f.clean();}
+});
+
+test.each(['finish','steer','footer off'])('unresolved review errors survive %s without masking missing receipts',async(exit)=>{
+  const f=fixture();try {
+    const {ctx,handlers,tools}=f;
+    let line='';
+    ctx.mode='tui';ctx.isIdle=()=>true;
+    ctx.ui.setStatus=(_:string,text?:string)=>{line=text ?? '';};
+    const end={messages:[{role:'assistant',stopReason:'stop'}]};
+    await f.commands.huimem.handler('auto learn on 1',ctx);
+    if(exit==='footer off') await f.commands.huimem.handler('auto status off',ctx);
+    const quote='Use a local lock.';
+    await memoryBlock(f,quote);await handlers.agent_end(end,ctx);await handlers.agent_start({},ctx);
+    const change={id:'lock',kind:'fact',status:'active',text:quote,expectedVersion:0,source:{origin:'user',quote}};
+    const result=await tools.project_memory.execute('bad',{op:'commit',changes:[change]},null,null,ctx);
+    if(exit==='footer off') {
+      expect(tools.project_memory.renderResult(result,{expanded:false})).toContain('USER_SOURCE_REQUIRED');
+      return;
+    }
+    expect(line).toContain('USER_SOURCE_REQUIRED');
+    if(exit==='steer') await handlers.message_start({message:{role:'user',content:'Other work.'}},ctx);
+    else await handlers.agent_end(end,ctx);
+    expect(f.levels.filter(x=>x.message.includes('USER_SOURCE_REQUIRED') && x.message.includes('lock'))).toHaveLength(1);
+    expect(line).not.toContain('USER_SOURCE_REQUIRED');
+    if(exit==='finish') expect(f.levels.some(x=>x.message.includes('no new receipt'))).toBe(true);
+  }finally{f.clean();}
+});
+
 test('missing receipts stay visible, and turning off the footer stops animation without silencing review warnings',async()=>{
   const f=fixture();try {
     let line:string|undefined;
@@ -2502,6 +2576,92 @@ test('growing Smart backlog is measured between confirmations, survives restart 
     expect(JSON.parse(f.notices.at(-1).content)).toMatchObject({pendingSources:4,autoLag:{previousPending:2,pending:4,delta:2}});
     expect(turns()).toHaveLength(2);
   } finally {f.clean();}
+});
+
+test('adaptive review halves the interval only on measured growth and charges only its own model requests',async()=>{
+  const f=fixture();try {
+    const {ctx,handlers,commands}=f;
+    let line='';
+    const {notify}=ctx.ui;
+    scriptedUi(f,[starting('Automation'),starting('Auto learning:'),'adaptive 5 3500','Back',undefined]);
+    ctx.ui.notify=notify;
+    ctx.isIdle=()=>true;ctx.getContextUsage=()=>({tokens:80,contextWindow:128000});
+    ctx.ui.setStatus=(_:string,text?:string)=>{line=text ?? '';};
+    ctx.ui.theme={fg:(tone:string,text:string)=>`<${tone}>${text}</${tone}>`};
+    const cmd=(arg:string)=>commands.huimem.handler(arg,ctx);
+    const status=async()=>{await cmd('learn status');return JSON.parse(f.notices.at(-1).content);};
+    const turns=()=>f.notices.filter(n=>n.customType==='huimem-learn').length;
+    const end={messages:[{role:'assistant',stopReason:'stop'}]};
+    let workId=0;
+    const work=async(n:number)=>{
+      for(let j=0;j<n;j++) {
+        await memoryBlock(f,`Work ${++workId}`);
+        await handlers.message_end({message:{role:'assistant',content:`Checked ${workId}`,usage:{totalTokens:90000}}},ctx);
+        await handlers.agent_end(end,ctx);
+      }
+    };
+    const finish=async()=>{
+      await handlers.agent_start({},ctx);
+      await handlers.message_end({message:{role:'assistant',stopReason:'toolUse',usage:{input:400,output:100,cacheRead:200,cacheWrite:50}}},ctx);
+      const result=await f.tools.project_memory.execute('ack',{op:'learn',action:'complete',
+        outcome:'nothing-durable',records:[],summary:'Checked routine messages.'},null,null,ctx);
+      expect(result.details.unchanged).toBe(false);
+      await handlers.message_end({message:{role:'assistant',stopReason:'stop',usage:{totalTokens:250,input:200,output:50}}},ctx);
+      await handlers.agent_end(end,ctx);
+    };
+    await cmd('');
+    await work(5);expect(turns()).toBe(1);await finish();
+    expect(await status()).toMatchObject({effectiveInterval:5,adaptive:{used:1000,remaining:2500}});
+    await work(5);expect(turns()).toBe(2);await finish();
+    expect(line).toContain('<warning>lag +2</warning>');
+    expect(line).toContain('4 left');
+    expect(f.levels.some(x=>x.message.includes('AUTO_LEARN_LAG'))).toBe(false);
+    expect(await status()).toMatchObject({effectiveInterval:2,autoLearnEvery:5,adaptive:{used:2000}});
+    await work(1);expect(turns()).toBe(2);
+    expect(line).toContain('lag +2');
+    await cmd('auto reminders off');expect(line).not.toContain('lag +2');
+    await cmd('auto reminders on');await work(1);expect(turns()).toBe(3);await finish();
+    expect(line).not.toContain('lag +2');
+    expect(await status()).toMatchObject({effectiveInterval:5,adaptive:{used:3000,remaining:500,paused:'insufficient budget'}});
+    await cmd('auto learn off');await cmd('auto learn adaptive 5 3500');
+    await work(5);expect(turns()).toBe(3);
+    expect(line).toContain('budget');
+    await cmd('auto learn adaptive 5 4000');
+    await work(5);expect(turns()).toBe(4);await finish();
+    expect(await status()).toMatchObject({adaptive:{used:4000,remaining:0,paused:'budget reached'}});
+    await work(5);expect(turns()).toBe(4);
+    await cmd('auto learn smart 5');await work(5);expect(turns()).toBe(5);
+  }finally{f.clean();}
+});
+
+test('adaptive opt-in is explicit, checks context and fails closed on unknown usage even after an interrupted review',async()=>{
+  const f=fixture();try {
+    const {ctx,handlers}=f,settings=join(f.dir,'.memory/settings.json');
+    ctx.mode='tui';ctx.isIdle=()=>true;ctx.getContextUsage=()=>({tokens:6000,contextWindow:128000});
+    const cmd=(arg:string)=>f.commands.huimem.handler(arg,ctx);
+    const turns=()=>f.notices.filter(n=>n.customType==='huimem-learn').length;
+    const work=async()=>{
+      await memoryBlock(f,'Continue the export work.');
+      await handlers.agent_end({messages:[{role:'assistant',stopReason:'stop'}]},ctx);
+    };
+    for(const bad of ['adaptive','adaptive 1','adaptive 1 0','adaptive 1 -500','adaptive 1 0.1','adaptive 2 3000 extra','adaptive 1 9007199254740992','smart 1 3000','on 1 3000']) {
+      await cmd('auto learn '+bad);expect(f.notices.at(-1).content).toContain('Usage:');
+    }
+    await cmd('auto all on');await work();expect(turns()).toBe(0);
+    writeFileSync(settings,JSON.stringify({autoLearnSmart:true,autoLearnEvery:1,autoLearnTokenBudget:'oops',external:1}));
+    await work();expect(turns()).toBe(0);
+    await cmd('auto learn adaptive 1 5000');await work();expect(turns()).toBe(0);
+    await cmd('auto learn adaptive 1 20000');await work();expect(turns()).toBe(1);
+    await handlers.agent_start({},ctx);
+    await handlers.message_end({message:{role:'assistant',stopReason:'toolUse',usage:{totalTokens:8000}}},ctx);
+    await handlers.message_end({message:{role:'assistant',stopReason:'aborted',usage:{totalTokens:0}}},ctx);
+    await handlers.agent_end({messages:[{role:'assistant',stopReason:'aborted'}]},ctx);
+    await work();expect(turns()).toBe(1);
+    await cmd('learn status');
+    expect(JSON.parse(f.notices.at(-1).content)).toMatchObject({reviewedBatches:0,adaptive:{used:8000,paused:'usage unavailable'}});
+    await cmd('auto all off');await cmd('auto all on');await work();expect(turns()).toBe(1);
+    expect(JSON.parse(readFileSync(settings,'utf8'))).toMatchObject({external:1,autoLearnEvery:0,autoLearnTokenBudget:0});
+  }finally{f.clean();}
 });
 
 test('smart learning ignores chatter without dropping it, then reviews one packet at the work threshold',async()=>{
