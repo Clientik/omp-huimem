@@ -3,7 +3,12 @@ import { resolve } from 'node:path';
 import { AUTOMATION, AUTO_LEARN, LIMITS, REQUIRED_MAX, DOCUMENTS_MAX, documentPath, effectiveInterval, readSettings, writeSettings, SETTINGS_PATH, type Automation, type Settings } from '../memory/settings';
 import type { AdaptiveBudget } from '../memory/adaptive';
 import { apply, audit } from '../memory/adr-audit';
-import { initProject } from '../memory/starter';
+import { initProject, protectRuntime } from '../memory/starter';
+import { hasHistory as historyExists, HISTORY_MISSING, type ProjectEntry } from '../memory/project-entry';
+import { restoreProjectBackup } from '../memory/restore';
+import { guardScopePath } from '../memory/scopes';
+import { wikiLint } from '../memory/wiki';
+import type { Advice, MemoryHealth } from './memory-health';
 import { diagnoseMemory, formatDoctor } from '../memory/doctor';
 import { PLUGIN_VERSION } from '../memory/version';
 import { MemoryStore } from '../memory/core';
@@ -22,6 +27,9 @@ import { recoverProjection } from '../memory/projection';
 
 export type CommandDeps = {
   deployed: (ctx: any) => boolean;
+  entry:ProjectEntry;
+  closeOffer:()=>void;
+  projectHealth:(ctx:any)=>MemoryHealth;
   notEnabled: string;
   reportStatus: (ctx: any) => void;
   switchedOn: (ctx: any) => boolean;
@@ -160,11 +168,13 @@ export function registerSettingsCommand(pi: any, deps: CommandDeps) {
     const reader=new MemoryStore(root,{readOnly:true});
     try {return inspect(reader);} finally {reader.close();}
   }
-  const hasHistory = (ctx:any) => existsSync(resolve(ctx.cwd,'.memory/runtime/state.sqlite'));
+  const hasHistory = (ctx:any) => historyExists(ctx.cwd);
 
   function initialize(ctx:any, choice?:'auto'|'memory') {
     const r=initProject(ctx.cwd,choice==='auto' ? recommended : choice==='memory'
       ? {autoLearnEvery:0,autoLearnSmart:false,autoLearnTokenBudget:0} : undefined);
+    if(r.created.includes('.memory/MEMORY.md')) deps.entry.created(ctx.cwd);
+    deps.closeOffer();
     const registered=r.registeredDesign ? 'Canonical set: added .memory/DESIGN.md, the design document this init created, so the block lists it.' : '';
     const merge=r.differs.filter(p=>['AGENTS.md','.omp/config.yml','.omp/RULES.md'].includes(p));
     return {...r,registered,merge};
@@ -252,6 +262,8 @@ export function registerSettingsCommand(pi: any, deps: CommandDeps) {
           : 'Personal memory OFF in this OMP profile. No personal capture, reads, commits or injection; existing saved data is preserved.');
       } catch (error) {return say(String(error));}
     }
+    if(deps.deployed(ctx) && deps.switchedOn(ctx) && deps.entry.gap(ctx.cwd) && !['doctor','off','init'].includes(verb ?? ''))
+      return say(HISTORY_MISSING);
     if(verb==='quality' || verb==='usage' || (verb==='learn' && (value==='preview' || value==='report'))) {
       if(verb==='usage' && value) return say('Usage: /huimem usage');
       const review=verb==='quality' && value?.startsWith('review ');
@@ -376,6 +388,7 @@ export function registerSettingsCommand(pi: any, deps: CommandDeps) {
       let r;
       try { r = initialize(ctx); } catch (e) { return say('Init failed: ' + String(e)); }
       const {merge,registered}=r;
+      if(deps.entry.gap(ctx.cwd)) return say(HISTORY_MISSING);
       // Нативная память OMP строит свой блок системного промпта при создании сессии (sdk.ts:3998 в
       // OMP 18.12.6), поэтому выключение целиком действует с нового окна.
       const native = r.ompMemory.state === 'set'
@@ -681,10 +694,17 @@ export function registerSettingsCommand(pi: any, deps: CommandDeps) {
       {label:'Enable with auto learning (recommended)',description:reviewCost},
       {label:'Enable memory only',description:'Save and recall without reviewing history. The curator may still request drafts from this model.'},
       {label:'Skip',description:'Leave this project untouched. You can reopen /huimem later.'},
+      {label:"Don't suggest here",description:'Hide this setup hint for this folder in your OMP profile. Manual setup stays available.'},
     ]);
-    if (choice!==0 && choice!==1) return;
+    if(choice!==0 && choice!==1) {
+      if(choice===3) await deps.entry.decline(ctx.cwd);
+      else deps.entry.defer(ctx.cwd);
+      deps.closeOffer();
+      return;
+    }
     if (deps.deployed(ctx)) return ui.notify('Memory was set up in another window. Reopen /huimem to see its settings.','warning');
     const r=initialize(ctx,choice===0?'auto':'memory');
+    if(deps.entry.gap(ctx.cwd)) return historyScreen(ctx);
     const ready=`Memory enabled · Auto learning: ${choice===0?'ON':'OFF'}`;
     const hint=deps.takeLearnHint(ctx);
     const notes=[
@@ -703,9 +723,42 @@ export function registerSettingsCommand(pi: any, deps: CommandDeps) {
     ui.notify(notes.join('\n'),r.ompMemory.state==='manual'?'warning':'info');
   }
 
+  async function historyScreen(ctx:any) {
+    const root=ctx.cwd,guard=sessionGuard(ctx), gap=deps.entry.gap(root);
+    if(deps.subagent(ctx) || deps.commitsPaused(ctx) || deps.learnState().review || ctx.isIdle?.()===false)
+      return ctx.ui.notify('Open /huimem in an idle main session with saving enabled.','warning');
+    if(gap==='sidecars') return ctx.ui.notify('SQLite companion files exist without state.sqlite. Preserve the entire runtime directory and check the backup before restoring.','warning');
+    const choice=await select(ctx,`huimem · ${root} · Project files found, no local history`,[
+      {label:'Restore from backup',description:'Use an offline .memory backup of this project. Restore only the project database, never settings or documents.'},
+      {label:'Start from documents',description:'Keep the documents and start an empty local history. Markdown cannot restore conversations or decisions.'},
+      {label:'Skip',description:'Do not capture messages or run reviews here. Reopen /huimem when ready.'},
+    ]);
+    if(choice!==0 && choice!==1) {deps.entry.defer(root);deps.closeOffer();return;}
+    const backup=choice===0 ? (await ctx.ui.input('Absolute path to the trusted backup .memory folder',''))?.trim() : undefined;
+    guard();
+    if(choice===0 && !backup) return;
+    const cfg=readSettings(root);
+    const title=backup?'Restore this project’s local history?':'Start an empty local history?';
+    const detail=(backup?`Confirm ${backup} is a trusted backup of this same project and all writers have stopped. `:'Existing snapshots and Wiki pages will not be imported as evidence. ')
+      + `Destination: ${root}. Protect runtime in .gitignore and keep project settings. ${learnLabel(cfg)}. Curator: ${cfg.curator}. `
+      + (cfg.autoLearnEvery || cfg.curator!=='off' ? 'Existing automation may use extra model calls.' : '');
+    if(!await ctx.ui.confirm(title,detail)) return;
+    guard();
+    if(!deps.deployed(ctx) || !deps.switchedOn(ctx) || deps.entry.gap(root)!==gap || deps.commitsPaused(ctx)
+      || deps.learnState().review || ctx.isIdle?.()===false || JSON.stringify(cfg)!==JSON.stringify(readSettings(root)))
+      return ctx.ui.notify('Project or settings changed. Reopen /huimem before continuing.','warning');
+    guardScopePath(resolve(root,'.memory/runtime/state.sqlite'));
+    protectRuntime(root);
+    if(backup) restoreProjectBackup(root,backup);
+    else new MemoryStore(root).close();
+    deps.closeOffer();
+    ctx.ui.notify((backup?'Project history restored.':'Started an empty history. Documents kept.')+' Memory is available from the next message.','info');
+  }
+
   async function settingsScreen(ctx: any) {
     const ui=ctx.ui;
     let cursor=0;
+    let inspected=false;
     for (;;) {
       if (!deps.deployed(ctx)) return setup(ctx);
       const cfg=readSettings(ctx.cwd);
@@ -717,11 +770,20 @@ export function registerSettingsCommand(pi: any, deps: CommandDeps) {
         if (resume===0) await run('on',undefined,ctx);
         return;
       }
+      if(deps.entry.gap(ctx.cwd)) return historyScreen(ctx);
+      const monitor=deps.projectHealth(ctx);
+      let advice:Advice[]=[];
       let records='0', view='empty', problem=deps.health();
       if (hasHistory(ctx)) try {
-        const snapshot=readProject(ctx.cwd,s=>({count:s.visibleCounts().records,view:s.status().projection.state}));
-        records=String(snapshot.count);
-        view=snapshot.view;
+        const snapshot=readProject(ctx.cwd,s=>{
+          if(!inspected) {monitor.inspect(s,true);inspected=true;}
+          const {records,drafts}=s.visibleCounts();
+          const pause=cfg.autoLearnTokenBudget ? deps.adaptiveBudget(ctx).status(cfg.autoLearnTokenBudget).paused : undefined;
+          return {records,advice:monitor.report(s,drafts,!!cfg.autoLearnEvery,pause).visible};
+        });
+        records=String(snapshot.records);
+        advice=snapshot.advice;
+        view=monitor.view;
         if (view==='conflict'||view==='pending') problem=`RECORDS.md: ${view}`;
       } catch (error) { records='?'; problem=String(error); }
       const hidden=deps.toolHidden();
@@ -730,6 +792,7 @@ export function registerSettingsCommand(pi: any, deps: CommandDeps) {
         async()=>{await run(hidden?'omp':'doctor',undefined,ctx);return true;}];
       const items: MenuItem[] = [
         ...(problem?[check]:[]),
+        ...(advice.length && cfg.reminders ? [[`Recommendations · ${advice.length}`,advice[0].label,()=>recommendations(ctx,advice)] as MenuItem] : []),
         ['What was saved','Browse recent records and their sources. Drafts are not decisions.',async()=>savedScreen(ctx)],
         [`Auto learning: ${cfg.autoLearnEvery?'ON':'OFF'}`,'Change automatic reviews or catch up on saved messages.',async()=>learningScreen(ctx)],
         ['More','Check memory, prepare a project map, or adjust settings.',()=>moreScreen(ctx,check,view)],
@@ -748,6 +811,39 @@ export function registerSettingsCommand(pi: any, deps: CommandDeps) {
       cursor = index;
       if (await items[index][2]()) return;
     }
+  }
+
+  function recommendations(ctx:any,advice:Advice[]) {
+    const act=async(item:Advice)=>{
+      if(!deps.deployed(ctx) || !deps.switchedOn(ctx) || !hasHistory(ctx)) return true;
+      switch(item.action) {
+        case 'review': return reviewSaved(ctx);
+        case 'learning': await learningScreen(ctx);return true;
+        case 'proposals': await run('proposals',undefined,ctx);break;
+        case 'quality': {
+          const q=readProject(ctx.cwd,s=>qualityReport(s));
+          const pairs=[...q.conflicts,...q.mergeCandidates].map(p=>p.ids.map((id,i)=>`${id}@${p.versions[i]}`).join(' ↔ ')+': '+p.reasons.join(', '));
+          send(['Possible matches only. Compare originals under What was saved. No records changed.',...pairs].join('\n'));
+          break;
+        }
+        case 'wiki': {
+          const result=readProject(ctx.cwd,wikiLint);
+          send([`Wiki: ${result.checked} checked${result.truncated?' (partial)':''}. Recheck original sources before republishing.`,
+            ...result.issues.map(i=>`${i.code} · ${'id' in i ? i.id : 'Wiki'}: ${i.detail}`)].join('\n'));
+          break;
+        }
+        case 'records': return savedScreen(ctx);
+        case 'check': await run('doctor',undefined,ctx);break;
+      }
+      return true;
+    };
+    return subScreen(ctx,'Recommendations · choose a next step',async()=>[
+      ...advice.map(item=>[item.label,item.detail,()=>act(item)] as MenuItem),
+      ['Auto learning','Adjust the interval or change the learning mode.',()=>learningScreen(ctx)],
+      ['Later','Hide these suggestions in this session until the situation changes.',async()=>{
+        deps.projectHealth(ctx).later(advice);deps.refreshStatus(ctx);return true;
+      }],
+    ]);
   }
 
   function moreScreen(ctx:any, check:MenuItem, view:string) {

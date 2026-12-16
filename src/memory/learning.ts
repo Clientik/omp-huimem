@@ -133,6 +133,19 @@ export function learningDelta(store:MemoryStore) {
   const {autoLag}=readState(store);
   return autoLag ? lagDelta(autoLag) : null;
 }
+
+// Fast path for the terminal. Stop after five full source batches; the actual
+// cost preview still uses sourceSpan and is only requested by a human.
+export function learningPulse(store:MemoryStore) {
+  const state=readState(store),{cursor,autoLag,reviewedBatches}=state;
+  anchor(store,cursor,false);
+  const limit=5*MAX_SOURCES;
+  const count=store.db.query<{n:number},[number,number]>(
+    'SELECT COUNT(*) n FROM (SELECT 1 FROM episodes WHERE rowid>? LIMIT ?)'
+  ).get(cursor?.position ?? 0,limit)!.n;
+  const pending=count+Number(!!cursor && !cursor.complete);
+  return {large:pending>=limit,pending:Math.min(limit,pending),delta:autoLag ? lagDelta(autoLag) : null,reviewedBatches};
+}
 function backlog(store:MemoryStore,{cursor,autoLag}:State) {
   return {pendingSources:pendingSources(store,cursor),partialSource:!!cursor && !cursor.complete,
     ...(autoLag ? {autoLag:{...autoLag,delta:lagDelta(autoLag)}} : {})};

@@ -3,7 +3,8 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { MemoryStore, type Change } from '../src/memory/core';
-import { proposalReport, qualityReport, qualityReviewInput } from '../src/memory/quality';
+import { proposalReport, qualityHealth, qualityReport, qualityReviewInput } from '../src/memory/quality';
+import { wikiPublish } from '../src/memory/wiki';
 
 function fixture(fn:(s:MemoryStore)=>void) {
   const dir=mkdtempSync(join(tmpdir(),'huimem-quality-')),s=new MemoryStore(dir);
@@ -14,6 +15,21 @@ function add(s:MemoryStore,id:string,text:string,quote=text,extra:Partial<Change
   s.commit('source',[{id,kind:'fact',status:'active',text,expectedVersion:0,source:{episode,quote},...extra}],'Saved.');
   return episode;
 }
+
+test('health separates broken evidence, dependency drift and stale Wiki without counting retired records',()=>fixture(s=>{
+  const episode=add(s,'base','Keep release builds signed.');
+  const archived=add(s,'old','Retired note.',undefined,{status:'retired'});
+  const text='Version one';
+  writeFileSync(join(s.root,'policy.txt'),text);
+  s.commit('file',[{id:'policy',kind:'fact',status:'active',text,expectedVersion:0,source:s.fileSource('policy.txt',text)}],'Policy.');
+  add(s,'dependent','Read the current policy.',undefined,{dependsOn:[{id:'policy'}]});
+  wikiPublish(s,{id:'release',title:'Release policy',body:'Ship signed builds.',records:[{id:'base',version:1}]});
+  expect(qualityHealth(s)).toMatchObject({stale:0,missing:0,wiki:0});
+  writeFileSync(join(s.root,'policy.txt'),'Version two');
+  s.db.query('DELETE FROM episodes WHERE id IN (?,?)').run(episode,archived);
+  expect(qualityHealth(s)).toMatchObject({stale:2,missing:2,wiki:1});
+  expect(s.current('dependent')).toMatchObject({version:1,status:'active',freshness:'STALE'});
+}));
 
 test('near duplicates, numeric conflicts, negation and conditional changes are independent review signals, not mutations',()=>fixture(s=>{
   const quote='Только если кэш доступен, ждать 30 секунд.';
@@ -28,6 +44,10 @@ test('near duplicates, numeric conflicts, negation and conditional changes are i
   try {
     const before=s.db.query('PRAGMA data_version').get();
     const report=qualityReport(reader);
+    const health=qualityHealth(reader);
+    expect(health.conflicts).toBeGreaterThan(0);
+    expect(health.duplicates).toBeGreaterThan(0);
+    expect(health.limited).toBe(false);
     expect(report.proposals.count).toBe(1);
     expect(report.sourceChecks.find(x=>x.id==='wait')?.reasons).toEqual(expect.arrayContaining(['numbers','condition']));
     expect(report.mergeCandidates.some(pair=>pair.ids.includes('base') && pair.ids.includes('copy'))).toBe(true);

@@ -18,6 +18,8 @@ import { copyEpisodeEvidence, guardScopePath, isWithinScope, memoryScope, person
 import type { EpisodeEvidence, MemoryScope } from '../memory/scopes';
 import { wikiList, wikiRead, wikiPublish, wikiLint, wikiPlan, wikiDiscover, wikiStaleFor, gitHistory } from '../memory/wiki';
 import { learningBusy, learningDelta, learningStatus, learningNext, openReview, learningRead, learningComplete, type LearningPacket } from '../memory/learning';
+import { HISTORY_MISSING, ProjectEntry } from '../memory/project-entry';
+import { MemoryHealth, reviewFailure, reviewStop } from '../ui/memory-health';
 
 // Метка времени до минут: полные ISO-метки с миллисекундами стоили модели ~10 токенов каждая, порядок задаёт код.
 const minute = (iso: string) => iso.slice(0, 16).replace('T', ' ');
@@ -65,7 +67,6 @@ const NOT_ENABLED = 'PROJECT_MEMORY_NOT_ENABLED: no ' + ENABLE_MARKER + ' in thi
 const SWITCHED_OFF = 'PROJECT_MEMORY_OFF: memory is switched off in this project. ' +
   'Nothing is read, saved or injected. Only the user can resume it from /huimem.';
 const switchedOn = (ctx: any) => readSettings(ctx.cwd).enabled;
-const memoryOn = (ctx: any) => deployed(ctx) && switchedOn(ctx);
 const memoryWrapper = (event: any) => event.toolName === 'write' &&
   (event.input?.path === 'xd://project_memory' || event.details?.xdev?.tool === 'project_memory');
 
@@ -148,6 +149,7 @@ function reviewSummary(t:ReviewTotals,progress:ReturnType<typeof learningStatus>
 type Review = {
   mode:'one'|'all'|'auto'; number:number; offer:LearningPacket; guide:string;
   started:boolean; answered:boolean; acknowledged:boolean; stop:boolean;
+  problem?:{code:string;operation?:string};
   writes:{id:string;version:number}[];
   reads:ReviewReads; budget?:AdaptiveBudget;
   totals:ReviewTotals; conflictAttempts:number; skippedReports:number; skippedProposals:number;
@@ -219,6 +221,13 @@ export default function install(pi: ExtensionAPI, options: {agentDir?: string} =
   let curation: Review | undefined;
   let releaseReview: (()=>void) | undefined;
   const footer = new MemoryFooter();
+  const entry=new ProjectEntry(agentDir);
+  const memoryOn=(ctx:any)=>deployed(ctx) && switchedOn(ctx) && !entry.gap(ctx.cwd);
+  let health:MemoryHealth|undefined;
+  function projectHealth(ctx:any) {
+    if(!health || health.root!==ctx.cwd) health=new MemoryHealth(ctx.cwd);
+    return health;
+  }
   // Survives pause/off, menu edits and switching away and back. No counters
   // are shared between projects, sessions or separate host processes.
   const budgets=new Map<string,AdaptiveBudget>();
@@ -242,6 +251,10 @@ export default function install(pi: ExtensionAPI, options: {agentDir?: string} =
     reviewOnly=false;
   }
 
+  function recordFailure(s:MemoryStore,code:string) {
+    try { s.recordEvent(key(),'review-failed',reviewFailure(s,code)); }
+    catch(e) { pi.logger?.warn('[project-memory] Cannot record review diagnostic: '+String(e)); }
+  }
   function finishReview() {
     curation=undefined;
     const release=releaseReview;
@@ -274,13 +287,29 @@ export default function install(pi: ExtensionAPI, options: {agentDir?: string} =
       if (!deployed(ctx)) return;
       cfg = readSettings(ctx.cwd);
     }
-    if (!cfg.enabled || !cfg.reminders || cfg.autoLearnEvery || isSubagent(ctx) || commitsPaused(ctx) || toolHidden()) return;
+    if (!cfg.enabled || !cfg.reminders || cfg.autoLearnEvery || isSubagent(ctx) || commitsPaused(ctx) || toolHidden() || entry.gap(ctx.cwd)) return;
     learnHinted.add(ctx.cwd);
     return 'Auto learning: OFF. Messages are saved but not reviewed automatically. /huimem → Auto learning to enable or review them.';
   }
   function suggestLearning(ctx: ExtensionContext, cfg?: Settings) {
     const hint = takeLearnHint(ctx, cfg);
     if (hint) ctx.ui.notify(hint, 'info');
+  }
+  // Never block a startup hook on a dialog. Late-loaded plugins get the same
+  // passive invitation on the first ordinary request, not a model instruction.
+  async function offerEntry(ctx:ExtensionContext) {
+    if(!ctx.hasUI || ctx.mode!=='tui' || isSubagent(ctx) || toolHidden() || commitsPaused(ctx)) return;
+    const root=ctx.cwd, id=ctx.sessionManager?.getSessionId?.(), installed=deployed(ctx);
+    if(installed) {
+      const cfg=readSettings(root);
+      if(!cfg.enabled || !cfg.statusLine || !cfg.reminders) return;
+    }
+    try {
+      const hint=await entry.offer(root,installed);
+      if(!hint || root!==ctx.cwd || id!==ctx.sessionManager?.getSessionId?.()) return;
+      if(ctx.ui.setStatus) footer.invite(ctx,hint);
+      else {ctx.ui.notify('huimem · '+hint,'info');entry.defer(root);}
+    } catch(e) {pi.logger?.warn('[project-memory] Cannot offer setup: '+String(e));}
   }
   // Порог, на котором OMP сожмёт историю. Итоговые настройки расширению недоступны, поэтому оценка
   // по .omp/config.yml проекта поверх профиля; без них — правило OMP по умолчанию: окно минус
@@ -301,7 +330,7 @@ export default function install(pi: ExtensionAPI, options: {agentDir?: string} =
   }
   function resetScopes() {
     cancelLearning();resetLearnCount();countedRun='';
-    foreignStamp='';lagWarned=false;
+    foreignStamp='';lagWarned=false;health=undefined;
     store?.close(); store=undefined; root='';
     for (const scoped of scopedStores.values()) scoped.close();
     scopedStores.clear(); recentEvidence.clear(); recentSources.length=0; answerSources.length=0; askQuestions.clear();
@@ -347,17 +376,16 @@ export default function install(pi: ExtensionAPI, options: {agentDir?: string} =
   async function scopeLocation(ctx: Parameters<typeof deployed>[0], scope: MemoryScope) {
     if (evidenceRoot && evidenceRoot!==resolve(ctx.cwd)) resetScopes();
     evidenceRoot=resolve(ctx.cwd);
-    if (scope==='project') {
+    if(scope!=='personal') {
       if (!deployed(ctx)) throw new Error(NOT_ENABLED);
       if (!switchedOn(ctx)) throw new Error(SWITCHED_OFF);
+      if(entry.gap(ctx.cwd)) throw new Error(HISTORY_MISSING);
+    }
+    if (scope==='project') {
       return {source:ctx.cwd,storage:ctx.cwd};
     }
     if (scope==='personal' && !await personalEnabled())
       throw new Error('PERSONAL_MEMORY_NOT_ENABLED: only the human /huimem personal on command enables profile-owned memory');
-    if (scope==='session') {
-      if (!deployed(ctx)) throw new Error(NOT_ENABLED);
-      if (!switchedOn(ctx)) throw new Error(SWITCHED_OFF);
-    }
     const storage=scope==='personal' ? personalRoot(await agentDir()) : sessionRoot(ctx.cwd,ctx.sessionManager?.getSessionId?.());
     return {source:scope==='personal' ? storage : ctx.cwd,storage};
   }
@@ -423,6 +451,7 @@ export default function install(pi: ExtensionAPI, options: {agentDir?: string} =
   }
   function get(ctx: any) {
     if (!store || root !== ctx.cwd) {
+      if(entry.gap(ctx.cwd)) throw new Error(HISTORY_MISSING);
       store?.close(); store = undefined; root = ctx.cwd;
       foreignStamp='';
       try {
@@ -444,14 +473,17 @@ export default function install(pi: ExtensionAPI, options: {agentDir?: string} =
         footer.hide();
         return ctx.ui.setStatus('huimem', cfg?.statusLine ? 'huimem off' : undefined);
       }
+      if(entry.gap(ctx.cwd)) return;
       const s=get(ctx);
-      const {records}=s.visibleCounts();
+      const {records,drafts}=s.visibleCounts();
+      const monitor=projectHealth(ctx);
       const flags = (commitsPaused(ctx) ? ' · paused' : '')
         + (foreignStamp ? ` · mixed versions ${PLUGIN_VERSION}/${foreignStamp}` : '')
-        + (toolHidden() ? ' · tool unavailable' : '') + (error ? ' · error' : '');
-      const delta=cfg.autoLearnEvery && cfg.reminders ? learningDelta(s) : null;
+        + (toolHidden() ? ' · tool unavailable' : '') + (error ? ' · error' : '')
+        + (monitor.view==='conflict'||monitor.view==='pending' ? ` · RECORDS.md ${monitor.view}` : '');
       const pause=cfg.autoLearnTokenBudget ? adaptiveBudget(ctx).status(cfg.autoLearnTokenBudget).paused : undefined;
-      footer.show(ctx,records,flags,cfg.autoLearnEvery>0,delta ?? 0,pause);
+      const report=cfg.reminders && ctx.hasUI && ctx.mode==='tui' ? monitor.report(s,drafts,!!cfg.autoLearnEvery,pause) : undefined;
+      footer.show(ctx,records,flags,cfg.autoLearnEvery>0,report,pause);
     } catch { footer.hide(); }
   }
   // Запись события никогда не мешает работе: журнал — диагностика, а не часть хода.
@@ -673,6 +705,7 @@ export default function install(pi: ExtensionAPI, options: {agentDir?: string} =
 
   function reviewBlocked(ctx:ExtensionContext) {
     if (isSubagent(ctx)) return 'MAIN_AGENT_REQUIRED: /huimem learn belongs to the main agent';
+    if(deployed(ctx) && switchedOn(ctx) && entry.gap(ctx.cwd)) return HISTORY_MISSING;
     if (!memoryOn(ctx)) return deployed(ctx) ? SWITCHED_OFF : NOT_ENABLED;
     if (commitsPaused(ctx)) return 'COMMITS_PAUSED: resume before reviewing sources';
     if (error) return error;
@@ -713,6 +746,7 @@ export default function install(pi: ExtensionAPI, options: {agentDir?: string} =
         catch(e) {
           if(!all || !(e instanceof Error) || !e.message.startsWith('LEARN_CONFLICT:')) throw e;
           totals.conflictAttempts++;
+          recordFailure(s,'LEARN_CONFLICT');
           return finish(e.message);
         }
         if(all && !offer.id) {
@@ -727,6 +761,7 @@ export default function install(pi: ExtensionAPI, options: {agentDir?: string} =
         if(curation===pending) await Promise.race([ctx.waitForIdle(),waiting.promise]);
         if(curation!==pending) return all && store===s ? finish('Interrupted.',false,pending.acknowledged?0:pending.writes.length) : undefined;
         curation=undefined;
+        if(offer.id && !pending.acknowledged) recordFailure(s,pending.problem?.code ?? 'NO_RECEIPT');
         if(!all) {
           const progress=learningStatus(s);
           footer.finish(!offer.id || pending.acknowledged,progress.pendingSources);
@@ -796,13 +831,18 @@ export default function install(pi: ExtensionAPI, options: {agentDir?: string} =
     const failed=last?.role==='assistant' && last.stopReason && last.stopReason!=='stop';
     if(curation) {
       if(!curation.started) return;
-      if(failed) curation.stop=true;
+      if(failed) {
+        curation.stop=true;
+        const code=reviewStop(last);
+        if(code) curation.problem={code};
+      }
       if(last?.role==='assistant' && last.stopReason==='stop') curation.answered=true;
       if(curation.mode==='auto') {
-        const {acknowledged,totals,writes}=curation;
+        const {acknowledged,totals,writes,problem}=curation;
         curation.budget?.finish();
         finishReview();
         try {
+          if(!acknowledged) recordFailure(get(ctx),problem?.code ?? 'NO_RECEIPT');
           const progress=learningStatus(get(ctx)),lag=progress.autoLag;
           footer.finish(acknowledged,progress.pendingSources);
           const growing=acknowledged && (lag?.delta ?? 0)>0;
@@ -810,10 +850,13 @@ export default function install(pi: ExtensionAPI, options: {agentDir?: string} =
           const warn=growing && !lagWarned && cfg.reminders && !!cfg.autoLearnEvery;
           if(acknowledged) lagWarned=growing;
           refreshStatus(ctx);
-          notify(ctx,'huimem auto learn: '+(acknowledged?'':'no new receipt. No automatic retry; check /huimem learn status. ')
-            + reviewSummary(totals,progress,acknowledged?0:writes.length)
-            + (warn ? `\nAUTO_LEARN_LAG: ${lag!.previousPending} → ${lag!.pending} pending after consecutive automatic reviews. Use /huimem learn all 5 to catch up or shorten the interval.` : ''),
-            warn || !acknowledged ? 'warning' : 'info',acknowledged && footer.visible);
+          if(!acknowledged && footer.visible) {
+            const unconfirmed=writes.length ? ` · writes without a receipt ${writes.length}` : '';
+            notify(ctx,`huimem · no new receipt${unconfirmed}. No automatic retry. Open /huimem to check the review.`);
+          } else notify(ctx,'huimem auto learn: '+(acknowledged?'':'no new receipt. No automatic retry; open /huimem to check the review. ')
+              + reviewSummary(totals,progress,acknowledged?0:writes.length)
+              + (warn ? `\nAUTO_LEARN_LAG: ${lag!.previousPending} → ${lag!.pending} pending after consecutive automatic reviews. Use /huimem learn all 5 to catch up or shorten the interval.` : ''),
+            warn || !acknowledged ? 'warning' : 'info',footer.visible);
         } catch(e) {footer.reset();notify(ctx,'AUTO_LEARN_ERROR: '+String(e));}
       }
       return;
@@ -846,8 +889,8 @@ export default function install(pi: ExtensionAPI, options: {agentDir?: string} =
     evidenceRoot=resolve(ctx.cwd);
     active = memoryOn(ctx);
     const personal=await personalEnabled();
-    if (!active && !personal) { resetScopes(); return; }
-    if (!active) { cancelLearning();store?.close(); store=undefined; root=''; error=''; }
+    if (!active && !personal) { resetScopes(); await offerEntry(ctx); return; }
+    if (!active) { cancelLearning();store?.close(); store=undefined; root=''; error=''; await offerEntry(ctx); }
     run = randomUUID(); generation = 0; recentSources.length = 0; answerSources.length = 0;
     query = event.prompt ?? ''; sourceEpisode = ''; pendingPrompt = undefined; resetTurnNotes();
     // Keep the baseline across prompts in the same project, not just one turn.
@@ -893,6 +936,8 @@ export default function install(pi: ExtensionAPI, options: {agentDir?: string} =
       // An interruption after the receipt but before the final answer must
       // not launch another packet. Generated prose is not a new source.
       curation.answered=event.message.stopReason==='stop';
+      const code=reviewStop(event.message);
+      if(code) curation.problem={code};
       return;
     }
     try { settlePrompt(ctx); } catch (e) { healthFailure(ctx,e); }
@@ -1110,7 +1155,7 @@ export default function install(pi: ExtensionAPI, options: {agentDir?: string} =
     if(footer.reviewing && event.toolName==='project_memory' && 'input' in event)
       footer.activity(event.input as {op:string;action?:string});
     if (reads.has(event.toolName) || memoryWrapper(event)) return;
-    const enabled=active || await personalEnabled();
+    const enabled=active || (deployed(ctx) && switchedOn(ctx) && !!entry.gap(ctx.cwd)) || await personalEnabled();
     if (active) try { get(ctx).probe(); } catch (e) { healthFailure(ctx,e); }
     if (enabled && error) return { block: true, reason: error + '; restore memory storage before mutation.' };
     const input='input' in event ? event.input : undefined;
@@ -1268,6 +1313,11 @@ export default function install(pi: ExtensionAPI, options: {agentDir?: string} =
       if (curated) { const pending = curate(ctx, 'turn', ctx.hasUI ? undefined : AbortSignal.timeout(CURATOR_WAIT_MS)); if (!ctx.hasUI) await pending; }
       const missing = unsaved && !curated && !toolHidden() && auto.reminders;
       if (missing) footer.checkpointMissing = true;
+      if(!subagent && !reviewOnly && !curation && ctx.hasUI && ctx.mode==='tui' && auto.reminders && auto.statusLine) {
+        const monitor=projectHealth(ctx);
+        monitor.policyFailed=arch.configured && !arch.ok;
+        monitor.inspect(s);
+      }
       refreshStatus(ctx);
       // Ненастроенная проверка — обычное состояние нового проекта, а не событие хода:
       // о нём сообщают /huimem и op=status. Уведомление после первого ответа каждого процесса
@@ -1308,11 +1358,12 @@ export default function install(pi: ExtensionAPI, options: {agentDir?: string} =
   // Пути, которые сворачивают историю мимо session_before_compact (shake, snapcompact, overflow).
   // Событие только уведомляет, возвращать нечего; отметка одна и та же.
   pi.on('auto_compaction_start', async (_event: any, _ctx) => { if (active) { compacted = true; nearCompaction = undefined; } });
-  pi.on('session_start', (_event, ctx) => {
+  for(const name of ['session_start','session_switch'] as const) pi.on(name,async(_event,ctx)=>{
     resetScopes();
-    suggestLearning(ctx);
+    if(deployed(ctx) && !entry.gap(ctx.cwd)) suggestLearning(ctx);
+    else await offerEntry(ctx);
   });
-  for (const event of ['session_clear','session_before_switch','session_switch','session_before_branch','session_branch','session_before_tree','session_tree','session_shutdown'] as const)
+  for (const event of ['session_clear','session_before_switch','session_before_branch','session_branch','session_before_tree','session_tree','session_shutdown'] as const)
     pi.on(event, async () => {resetScopes();});
   // On hosts with transcript presenters enabled this also covers native Tern
   // and concise activity mode. A user expansion always takes precedence.
@@ -1653,6 +1704,7 @@ export default function install(pi: ExtensionAPI, options: {agentDir?: string} =
           }
           default: throw new Error('UNKNOWN_OPERATION');
         }
+        if(supplied && supplied.problem?.operation===p.op) supplied.problem=undefined;
         if (p.op==='wiki' && scope!=='project') {
           const qualify=(value: unknown): unknown => {
             if (typeof value==='string') return value.replace(/project_memory op=(wiki|recall)([^\\n]*)/g,`project_memory scope=${scope} op=$1$2`);
@@ -1672,6 +1724,7 @@ export default function install(pi: ExtensionAPI, options: {agentDir?: string} =
       } catch (e: any) {
         // Validation failures are recoverable; storage failure changes health and prevents mutations.
         const result=memoryToolError(e,p.op), code=result.details.code;
+        if(supplied && supplied===curation && !supplied.acknowledged) supplied.problem={code,operation:p.op};
         // Defer only correctable input errors in a live, supplied project review.
         // Conflicts, policy, evidence integrity and storage failures stay visible.
         if(supplied && supplied===curation && !supplied.acknowledged && p.op==='commit' && footer.reviewing && store
@@ -1693,17 +1746,19 @@ export default function install(pi: ExtensionAPI, options: {agentDir?: string} =
   });
   registerSettingsCommand(pi, {
     deployed, notEnabled: NOT_ENABLED, switchedOn,
+    entry,projectHealth,
+    closeOffer:()=>footer.hide(),
     reportStatus: ctx => {
       try {
         const status = memoryOn(ctx) ? { ...get(ctx).status(), architecture: check(ctx), error }
-          : { enabled: false, reason: deployed(ctx) ? SWITCHED_OFF : NOT_ENABLED };
+          : { enabled: false, reason: !deployed(ctx) ? NOT_ENABLED : !switchedOn(ctx) ? SWITCHED_OFF : HISTORY_MISSING };
         pi.sendMessage({ customType: 'project-memory-status', content: JSON.stringify(status), display: true, excludeFromContext:true });
       } catch (e) { healthFailure(ctx,e); }
     },
     setEnabled: (ctx, value) => {
       const cfg = writeSettings(ctx.cwd, { enabled: value });
       if (!cfg.enabled) resetScopes();
-      else active = true;
+      else active = !entry.gap(ctx.cwd);
       return cfg;
     },
     takeLearnHint,

@@ -69,10 +69,18 @@ function splitsSurrogate(text: string, at: number): boolean {
   return before >= 0xd800 && before <= 0xdbff && after >= 0xdc00 && after <= 0xdfff;
 }
 // Ветка git читается из файлов, без запуска git: .git — каталог или файл «gitdir: …» у worktree.
+export function gitDirectory(root:string) {
+  const dir=resolve(root,'.git'), info=statSync(dir,{throwIfNoEntry:false});
+  if(info?.isDirectory()) return dir;
+  if(info?.isFile() && info.size<=4096) {
+    const ref=readFileSync(dir,'utf8').trim().match(/^gitdir:\s*(.+)$/);
+    if(ref) return resolve(root,ref[1]);
+  }
+}
 export function gitBranch(root: string): string | null {
   try {
-    let dir = resolve(root, '.git');
-    if (statSync(dir).isFile()) dir = resolve(root, readFileSync(dir, 'utf8').replace(/^gitdir:\s*/, '').trim());
+    const dir=gitDirectory(root);
+    if(!dir) return null;
     const head = readFileSync(resolve(dir, 'HEAD'), 'utf8').trim();
     return head.startsWith('ref: refs/heads/') ? head.slice('ref: refs/heads/'.length) : head.slice(0, 12) || null;
   } catch { return null; }
@@ -552,6 +560,10 @@ export class MemoryStore {
   verifyRecord(id: string) {
     const row = this.latestRow(id);
     if (!row) return { id, exists: false, detail: 'no such record' };
+    return this.verifyRecordSource(id,row);
+  }
+  // A bulk inspection already holds the exact versions in its read transaction.
+  verifyRecordSource(id:string,row:{version:number;data:Change}) {
     const c = row.data, s = c.source;
     const base = { id, version: row.version, kind: c.kind, status: c.status, exists: true };
     const decided = verdict(c);
@@ -675,8 +687,9 @@ export class MemoryStore {
   }
   inspectRecords() {
     const rows=this.latestRecords(),authority=this.authority();
-    const index=new Map(rows.map(r=>[r.id,{version:r.version,data:r.data}]));
-    return rows.map(r=>({...r,staleReasons:this.staleness(r.data,authority,id=>index.get(id) ?? null)}));
+    const index=new Map(rows.map(r=>[r.id,r])),fileHashes=new Map<string,string|null>();
+    const lookup=(id:string)=>index.get(id) ?? null;
+    return rows.map(r=>({...r,staleReasons:this.staleness(r.data,authority,lookup,undefined,fileHashes)}));
   }
   // Advisory only: records carry their own evidence, so a repeated statement is named, never merged or rejected.
   sameTextRecords(ids: string[]) {

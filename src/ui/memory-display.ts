@@ -1,5 +1,6 @@
 import type { ExtensionContext } from '@oh-my-pi/pi-coding-agent';
 import type { LearningReceipt } from '../memory/learning';
+import type { MemoryHealth } from './memory-health';
 
 type Mode = 'auto' | 'all' | 'one';
 type Progress = {
@@ -101,12 +102,22 @@ export class MemoryFooter {
     this.clearLine?.();
     this.clearLine = undefined;
   }
-  show(ctx: ExtensionContext, records: number, flags: string, automatic: boolean, lag = 0, pause?: string) {
+  invite(ctx:ExtensionContext,hint:string) {
+    const ui=ctx.ui;
+    ui.setStatus('huimem','huimem · '+(ui.theme?.fg ? ui.theme.fg('accent',hint) : hint));
+    this.clearLine=()=>ui.setStatus('huimem',undefined);
+  }
+  show(ctx: ExtensionContext, records: number, flags: string, automatic: boolean, report?:ReturnType<MemoryHealth['report']>, pause?: string) {
     const ui = ctx.ui;
     const tui = ctx.hasUI && ctx.mode === 'tui';
     const color = (tone: Tone, text: string) => tui && ui.theme?.fg ? ui.theme.fg(tone, text) : text;
     const brand = color('accent', 'huimem') + ' ';
     const idle = `${records} rec · ` + (automatic ? color('success','auto') : color('muted','auto off'));
+    const lag=report?.lag ?? 0;
+    const count=report?.visible.length ?? 0;
+    const attention=count ? ' · '+color('warning',`attention: ${count} · /huimem`) : '';
+    const healthy=report?.checked && !report.items.length && !flags && !pause && !this.checkpointMissing
+      ? ' · '+color('success','healthy') : '';
     const alert = (lag > 0 ? ' · ' + color('warning', `lag +${lag}`) : '')
       + (pause ? ' · ' + color('warning', `! ${pause}`) : '');
     const warnings = (tui && this.checkpointMissing ? ' · ' + color('warning', '! no checkpoint') : '')
@@ -123,7 +134,7 @@ export class MemoryFooter {
       }
     };
     const redraw = () => {
-      if (!p) body = idle + alert + warnings;
+      if (!p) body = idle + alert + warnings + (attention || healthy);
       else {
         const state = p.finished ? (p.finished.acknowledged ? color('success', '✓') : color('warning', '!')) + ' ' : '';
         const coverage = p.total ? `${p.done}/${p.total} msg` + (p.partial ? ' partial' : ` · ${Math.floor(100*p.done/p.total)}%`) : 'empty queue';
@@ -131,7 +142,7 @@ export class MemoryFooter {
         const code = this.issues.keys().next().value;
         const issue = code ? ' · ' + color('warning', `! ${code}`) : '';
         body = `${state}${p.mode} #${p.packet}${issue} · ${coverage} · ` + color(p.saved ? 'success' : 'muted', `${p.saved} saved`)
-          + ` · ${step}${alert}${warnings}`;
+          + ` · ${step}${alert}${warnings}${p.finished ? attention : ''}`;
       }
       paint();
     };

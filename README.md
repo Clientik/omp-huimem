@@ -16,17 +16,15 @@ Install the current `main` branch once for your OMP profile:
 omp plugin install github:Clientik/omp-huimem#main
 ```
 
-Open OMP in the project root and type **`/huimem`**. This is the only menu you need.
+Open OMP in the project root and type **`/huimem`**. Choose **Enable with auto learning** to save context and periodically review messages with the current model. Reviews use extra turns. The budget is checked between reviews, not during them.
 
-- **Enable with auto learning** (recommended): save project context and periodically review saved messages with the current model. Reviews use extra turns. The session budget is checked between reviews, not a hard spending cap.
-- **Enable memory only**: save and recall without automatic history review. The curator can still ask the same model for draft suggestions.
-- **Skip**: leave the project untouched.
+Prefer to review messages yourself? Choose **Enable memory only**. The curator may still ask the model for draft suggestions. **Skip** leaves the project untouched.
 
-Setup adds missing starter files, excludes local history from Git and turns off native OMP memory for this project where possible. The optional project map starts as an editable request. Skip it or press Enter to send it.
+Setup adds missing starter files, excludes local history from Git and turns off native OMP memory for this project where possible. You can skip the project map.
 
 ## Work as usual
 
-Relevant records return automatically. The footer shows review progress. Reopen the menu to see **What was saved**, review a backlog under **Auto learning**, or disable project memory without deleting it. **More** contains diagnostics and advanced settings.
+Relevant records return automatically. The footer shows review progress and flags issues. Open **`/huimem`** to see what was saved or follow a recommendation. You can defer it with **Later**. After cloning a project, the menu can help you restore local history from a backup.
 
 History stays in `.memory/runtime/`. Review project files before sharing them. With a cloud model, context and messages selected for review reach that provider. Personal memory is a separate opt-in. A matching quote shows where a claim came from, not that it is true.
 

@@ -2095,7 +2095,7 @@ function fixture() {
     ui: { notify: (s: string, level = 'unset') => { notices.push(s); levels.push({ message: s, level }); } },
     sessionManager: { getSessionId: () => 'session-test' } };
   install(pi, {agentDir:join(dir,'agent-profile')});
-  return { dir, handlers, tools, ctx, notices, levels, commands, omp, clean() { handlers.session_shutdown?.({},ctx); rmSync(dir,{recursive:true,force:true}); } };
+  return { dir, handlers, tools, ctx, notices, levels, commands, omp, pi, clean() { handlers.session_shutdown?.({},ctx); rmSync(dir,{recursive:true,force:true}); } };
 }
 test('automatic prompt capture, recall, stop checkpoint, bounded retry', async () => {
   const f = fixture(); try {
@@ -2655,6 +2655,7 @@ test('missing receipts stay visible, and turning off the footer stops animation 
     expect(line).toContain('0/1 msg');
     expect(line).not.toContain('✓');
     expect(f.levels.some(x=>x.level==='warning' && x.message.includes('no new receipt'))).toBe(true);
+    expect(f.levels.some(x=>x.message.includes('conflict attempts'))).toBe(false);
     await review('Second');
     expect(frames.size).toBe(1);
     await f.commands.huimem.handler('auto status off',ctx);
@@ -2774,6 +2775,10 @@ test('adaptive opt-in is explicit, checks context and fails closed on unknown us
     writeFileSync(settings,JSON.stringify({autoLearnSmart:true,autoLearnEvery:1,autoLearnTokenBudget:'oops',external:1}));
     await work();expect(turns()).toBe(0);
     await cmd('auto learn adaptive 1 5000');await work();expect(turns()).toBe(0);
+    const pause=scriptedUi(f,[starting('Recommendations'),'Back','Close']);
+    await cmd('');
+    expect(pause[1].labels.join(' ')).toContain('insufficient budget');
+    expect(turns()).toBe(0);
     await cmd('auto learn adaptive 1 20000');await work();expect(turns()).toBe(1);
     await handlers.agent_start({},ctx);
     await handlers.message_end({message:{role:'assistant',stopReason:'toolUse',usage:{totalTokens:8000}}},ctx);
@@ -3066,6 +3071,219 @@ test('automation parts switch off independently and restoring defaults never opt
     const saved=JSON.parse(readFileSync(join(f.dir,'.memory/settings.json'),'utf8'));
     expect(saved).toMatchObject({curator:'off',journal:false,fileNotes:false,reminders:false,statusLine:false});
   } finally { f.clean(); }
+});
+
+test('a checkout cannot overwrite leftover SQLite journals or apply restoration consent in another directory',async()=>{
+  const f=fixture(),other=fixture();try {
+    const db=join(f.dir,'.memory/runtime/state.sqlite'), incoming=join(f.dir,'.memory/RECORDS.md');
+    mkdirSync(join(f.dir,'.memory/runtime'));
+    writeFileSync(incoming,'External');
+    writeFileSync(db+'-wal','Keep this before recovery');
+    const menu=scriptedUi(f,['Start from documents',true]);
+    await f.commands.huimem.handler('',f.ctx);
+    expect(menu).toHaveLength(0);
+    expect(readFileSync(db+'-wal','utf8')).toBe('Keep this before recovery');
+    expect(existsSync(db)).toBe(false);
+    rmSync(db+'-wal');
+    scriptedUi(f,['Start from documents']);
+    f.ctx.ui.confirm=async()=>{f.ctx.cwd=other.dir;return true;};
+    await f.commands.huimem.handler('',f.ctx);
+    expect(f.notices.map(String).join(' ')).toContain('Project or session changed');
+    expect(existsSync(db)).toBe(false);
+    expect(existsSync(join(other.dir,'.memory/runtime'))).toBe(false);
+  }finally{other.clean();f.clean();}
+});
+
+test('quality recommendations open original version pairs and drafts without changing them or calling the model',async()=>{
+  const f=fixture(),s=new MemoryStore(f.dir);try {
+    const text='Keep the local archive encrypted.',episode=s.capture('user','user',text);
+    s.commit('seed',Array.from({length:30},(_,i)=>({id:'draft-'+i,kind:'fact',status:'proposed',
+      expectedVersion:0,text,source:{episode,quote:text}})),'Drafts');
+    const before=s.latestRecords();
+    const screens=scriptedUi(f,[starting('Recommendations'),starting('Compare records')]);
+    await f.commands.huimem.handler('',f.ctx);
+    expect(screens[1].labels.join(' ')).toContain('30 drafts');
+    expect(f.notices.at(-1)).toMatchObject({excludeFromContext:true,content:expect.stringMatching(/draft-[0-9]+@1 ↔ draft-[0-9]+@1/)});
+    expect(s.latestRecords()).toEqual(before);
+    expect(f.notices.some(n=>n.customType==='huimem-learn')).toBe(false);
+  }finally{s.close();f.clean();}
+});
+
+test('a checkout offers setup in the footer only; deferring and opting out cannot write project state or suppress a different checkout',async()=>{
+  const f=fixture();try {
+    rmSync(join(f.dir,'.memory'),{recursive:true});
+    mkdirSync(join(f.dir,'.git'));
+    let line='';
+    const show=(answers:any[])=>{
+      const screens=scriptedUi(f,answers);
+      f.ctx.ui.setStatus=(_:string,text?:string)=>{line=text ?? '';};
+      return screens;
+    };
+    const screens=show(['Skip']);
+    const start=(ctx=f.ctx)=>f.handlers.session_start({},ctx);
+    for(const mode of ['print','json','rpc']) await start({...f.ctx,mode});
+    await start({...f.ctx,agent:{kind:'sub'}});
+    expect(line).toBe('');
+    await start();
+    expect(line).toContain('/huimem');
+    expect(screens).toHaveLength(0);
+    await f.commands.huimem.handler('',f.ctx);
+    await f.handlers.before_agent_start({prompt:'Read code.'},f.ctx);
+    expect(line).toBe('');
+    expect(existsSync(join(f.dir,'agent-profile'))).toBe(false);
+    const offer=show([starting("Don't suggest")]);
+    await f.commands.huimem.handler('',f.ctx);
+    expect(offer[0].labels.some(l=>l.startsWith("Don't suggest"))).toBe(true);
+    expect(existsSync(join(f.dir,'.memory'))).toBe(false);
+    const other=join(f.dir,'other');mkdirSync(join(other,'.git'),{recursive:true});
+    await start({...f.ctx,cwd:other});
+    expect(line).toContain('/huimem');
+    const fresh=fixture();try {
+      const ctx={...f.ctx,cwd:f.dir};
+      install(fresh.pi,{agentDir:join(f.dir,'agent-profile')});
+      line='';await fresh.handlers.session_start({},ctx);
+      expect(line).toBe('');
+      const menu=show(['Enable memory only']);
+      await fresh.commands.huimem.handler('',f.ctx);
+      expect(menu[0].labels).toContain('Enable memory only');
+      expect(await memoryBlock({...fresh,ctx:f.ctx},'Work after explicit consent')).toContain('Memory ready');
+    } finally {fresh.clean();}
+  }finally{f.clean();}
+});
+
+test('a checkout with documents but no local history does not record, enable paid reviews, or treat a snapshot as evidence before explicit choice',async()=>{
+  const f=fixture();try {
+    const records=join(f.dir,'.memory/RECORDS.md'),db=join(f.dir,'.memory/runtime/state.sqlite');
+    writeFileSync(records,'This is only a readable copy.');
+    writeFileSync(join(f.dir,'.memory/settings.json'),JSON.stringify({autoLearnEvery:1,curator:'off',external:42}));
+    let line='';
+    const screens=scriptedUi(f,['Skip']);
+    f.ctx.ui.setStatus=(_:string,t?:string)=>{line=t??'';};
+    await f.handlers.session_start({},f.ctx);
+    expect(line).toContain('local history');
+    expect(line).toContain('/huimem');
+    await f.commands.huimem.handler('',f.ctx);
+    expect(screens[0].labels).toContain('Restore from backup');
+    await f.handlers.before_agent_start({prompt:'This should not be archived.'},f.ctx);
+    expect(await f.handlers.context({messages:[]},f.ctx)).toBeUndefined();
+    await f.handlers.agent_end({messages:[{role:'assistant',stopReason:'stop'}]},f.ctx);
+    for(const scope of ['project','session']){
+      const access=await f.tools.project_memory.execute('read',{op:'status',scope},null,null,f.ctx);
+      expect(access.details.code).toBe('PROJECT_HISTORY_MISSING');
+    }
+    expect((await f.handlers.tool_call({toolName:'write',input:{path:'.memory/RECORDS.md'}},f.ctx))?.block).toBe(true);
+    expect(f.notices.some(n=>n.customType==='huimem-learn')).toBe(false);
+    expect(existsSync(db)).toBe(false);
+    for(const confirmed of [false,true]){
+      scriptedUi(f,[starting('Start from documents'),confirmed]);
+      await f.commands.huimem.handler('',f.ctx);
+      expect(existsSync(db)).toBe(confirmed);
+    }
+    const reader=new MemoryStore(f.dir,{readOnly:true});
+    try {expect(reader.status()).toMatchObject({records:0,episodes:0});}finally{reader.close();}
+    expect(readFileSync(records,'utf8')).toBe('This is only a readable copy.');
+    expect(JSON.parse(readFileSync(join(f.dir,'.memory/settings.json'),'utf8'))).toEqual({autoLearnEvery:1,curator:'off',external:42});
+    expect(await memoryBlock(f,'After consent')).toContain('Memory ready');
+  }finally{f.clean();}
+});
+
+test('restoring a clone rechecks the project and user confirmation before installing the original history',async()=>{
+  const f=fixture(),backup=fixture();try {
+    mkdirSync(join(f.dir,'.git'));
+    writeFileSync(join(f.dir,'.memory/PROJECT.md'),'Project map');
+    const source=new MemoryStore(backup.dir),quote='Preserve this original requirement.';
+    const episode=source.capture('past','user',quote);
+    source.commit('past',[{id:'choice',kind:'fact',status:'active',text:quote,source:{episode,quote},expectedVersion:0}],'Previous version');
+    source.close();
+    const db=join(f.dir,'.memory/runtime/state.sqlite'),dir=join(backup.dir,'.memory');
+    for(const consent of [false,true]){
+      const options=scriptedUi(f,['Restore from backup',dir,consent]);
+      await f.commands.huimem.handler('',f.ctx);
+      expect(options[0].labels).toContain('Restore from backup');
+      expect(existsSync(db)).toBe(consent);
+    }
+    const record=await f.tools.project_memory.execute('read',{op:'recall',id:'choice'},null,null,f.ctx);
+    expect(record.details).toMatchObject({version:1,source:{episode,quote}});
+  }finally{f.clean();backup.clean();}
+});
+
+test('a large backlog offers a costed review even without auto learning; Later snoozes the reminder, never the source',async()=>{
+  const f=fixture(),s=new MemoryStore(f.dir);try {
+    for(let i=0;i<48;i++) s.capture('past','user',`Message ${i}`);
+    const screens=scriptedUi(f,[starting('Recommendations'),starting('Catch up'),'Skip','Later']);
+    let line='';f.ctx.ui.setStatus=(_:string,t?:string)=>{line=t??'';};
+    await memoryBlock(f,'Inspect my current project');
+    await f.handlers.session_stop({},f.ctx);
+    expect(line).toContain('attention');
+    await f.commands.huimem.handler('',f.ctx);
+    expect(screens[0].labels[0]).toStartWith('Recommendations');
+    expect(screens.some(v=>v.title.includes('49 saved messages') && v.title.includes('7 model turns'))).toBe(true);
+    expect(f.notices.some(n=>n.customType==='huimem-learn')).toBe(false);
+    expect((await f.tools.project_memory.execute('check',{op:'learn'},null,null,f.ctx)).details.pendingSources).toBe(49);
+    await memoryBlock(f,'More work');
+    expect(line).not.toContain('attention');
+    expect(existsSync(join(f.dir,'.memory/settings.json'))).toBe(false);
+  }finally{s.close();f.clean();}
+});
+
+test.each(['SOURCE','VERSION_CONFLICT','MODEL_ERROR','CONTEXT_LIMIT','NO_RECEIPT'])('failed automatic reviews classify %s, count recurrences and clear only with progress',async(cause)=>{
+  const f=fixture();try {
+    f.ctx.mode='tui';f.ctx.isIdle=()=>true;
+    const command=(name:string)=>f.commands.huimem.handler(name,f.ctx);
+    await command('auto learn on 1');
+    const tool=(value:any)=>f.tools.project_memory.execute('op',value,null,null,f.ctx);
+    const end={messages:[{role:'assistant',stopReason:'stop'}]};
+    const start=async(i:number)=>{
+      await memoryBlock(f,'Work '+i);await f.handlers.agent_end(end,f.ctx);await f.handlers.agent_start({},f.ctx);
+    };
+    for(let i=0;i<2;i++){
+      await start(i);
+      if(cause==='SOURCE'||cause==='VERSION_CONFLICT'){
+        const source=(await tool({op:'learn',action:'next'})).details.sources[0];
+        const result=await tool({op:'commit',changes:[{id:'bad',kind:'fact',status:'active',text:'Not verified.',
+          expectedVersion:cause==='SOURCE'?0:5,source:{origin:'episode',episode:source.id,quote:cause==='SOURCE'?'Not in packet':source.text}}]});
+        expect(result.details.code).toBe(cause);
+      }
+      const reason=cause==='CONTEXT_LIMIT'?'length':cause==='MODEL_ERROR'?'error':'stop';
+      await f.handlers.agent_end({messages:[{role:'assistant',stopReason:reason,errorMessage:'sensitive provider payload'}]},f.ctx);
+      await f.handlers.session_switch({},f.ctx);
+    }
+    const screens=scriptedUi(f,[starting('Recommendations'),'Back','Close']);
+    await command('');
+    expect(screens[1].labels.join(' ')).toContain(cause);
+    expect(screens[1].labels.join(' ')).toContain('×2');
+    expect(JSON.stringify(screens)).not.toContain('sensitive provider payload');
+    expect((await tool({op:'learn'})).details.reviewedBatches).toBe(0);
+    expect(f.notices.filter(n=>n.customType==='huimem-learn')).toHaveLength(2);
+    await start(3);
+    await tool({op:'learn',action:'complete',outcome:'nothing-durable',summary:'No lasting instruction.',records:[]});
+    await f.handlers.agent_end(end,f.ctx);
+    const next=scriptedUi(f,['Close']);await command('');
+    expect(next[0].labels[0]).toBe('What was saved');
+  }finally{f.clean();}
+});
+
+test('a checkout change invalidates a settled quality result without a model turn or rewriting the snapshot',async()=>{
+  const f=fixture(),s=new MemoryStore(f.dir);try {
+    mkdirSync(join(f.dir,'.git/logs'),{recursive:true});
+    const path=join(f.dir,'rule.ts'),text='export const value = 5;';
+    writeFileSync(path,text);
+    s.commit('seed',[{id:'file-value',kind:'fact',status:'active',expectedVersion:0,text,source:s.fileSource('rule.ts',text)}],'Verified');
+    const records=join(f.dir,'.memory/RECORDS.md');
+    const screens=scriptedUi(f,[starting('Recommendations'),'Back','Close']);
+    let line='';f.ctx.ui.setStatus=(_:string,t?:string)=>{line=t??'';};
+    const turn=async(prompt:string)=>{await memoryBlock(f,prompt);await f.handlers.session_stop({},f.ctx);};
+    await turn('First');expect(line).toContain('healthy');
+    writeFileSync(path,'export const value = 7;');
+    writeFileSync(join(f.dir,'.git/logs/HEAD'),'updated');
+    await turn('After pull');expect(line).toContain('attention');
+    await f.commands.huimem.handler('',f.ctx);
+    expect(screens[1].labels.join(' ')).toMatch(/source|stale/i);
+    writeFileSync(records,'Incoming snapshot from another machine');
+    await turn('After update');expect(line).toContain('conflict');
+    expect(readFileSync(records,'utf8')).toBe('Incoming snapshot from another machine');
+    expect(f.notices.some(n=>n.customType==='huimem-learn')).toBe(false);
+  }finally{s.close();f.clean();}
 });
 
 test.each(['Skip',undefined])('declining setup (%s) leaves an unrelated folder, OMP and the profile untouched',async(answer)=>{

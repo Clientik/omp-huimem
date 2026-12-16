@@ -8,6 +8,7 @@ import {projectionStatus} from './projection';
 import {readSettings,LIMITS} from './settings';
 import {PLUGIN_VERSION,compareVersions} from './version';
 import {learningNext} from './learning';
+import { historyGap } from './project-entry';
 
 const settingValue=(value:unknown) => typeof value==='number' && !Number.isFinite(value) ? String(value) : JSON.stringify(value);
 
@@ -95,12 +96,16 @@ export function diagnoseMemory(root:string):DoctorReport {
         if(projection && (projection.state==='conflict' || projection.state==='pending'))
           add('warning','PROJECTION_'+projection.state.toUpperCase(),projection.path,projection.error ?? 'Readable registry is not synchronized.',
             'Preserve and reconcile any manual edits, then run /huimem sync. Doctor does not publish files.');
+        if(projection?.state==='empty' && existsSync(resolve(root,'.memory/RECORDS.md')))
+          add('warning','EXTERNAL_SNAPSHOT','.memory/RECORDS.md','The snapshot has no matching local registry.',
+            'Keep the file separately. Check original documents or a verified database backup; do not import snapshots as evidence.');
       }
     } finally {store?.close();}
   } else {
     report.unavailable.push('database');
     add('warning','MEMORY_DATABASE_MISSING','.memory/runtime/state.sqlite','No memory database exists yet.',
-      'Start a normal OMP conversation in this project to initialize memory; doctor does not create a database.');
+      historyGap(root) ? 'Open /huimem to restore a trusted local backup or start from documents. Markdown is not a history backup.'
+        : 'Start a normal OMP conversation in this project to initialize memory; doctor does not create a database.');
   }
   if(records) for(const r of records) {
     if(r.data.status!=='retired' && r.staleReasons.length)

@@ -77,6 +77,21 @@ function nativeMemoryOff(base: string): NativeMemory {
   return { state: 'set', previous };
 }
 
+export function protectRuntime(base:string) {
+  // .gitignore дополняется, а не заменяется: база со стенограммой не должна попасть в git.
+  // Ссылка .gitignore проверяется до записи (находка проверки Codex v0.6.1): дописывание через
+  // ссылку наружу изменило бы чужой файл. lstat, а не existsSync: висячая ссылка тоже ссылка.
+  const ignore = resolve(base, '.gitignore');
+  let link = false;
+  try { link = lstatSync(ignore).isSymbolicLink(); } catch (e: any) { if (e.code !== 'ENOENT') throw e; }
+  if (link) safePath(base, '.gitignore');
+  const current = existsSync(ignore) ? readFileSync(ignore, 'utf8') : '';
+  const have = new Set(current.split(/\r?\n/).map(l => l.trim()));
+  const missing = lf(gitignore).split(/\r?\n/).map(l => l.trim()).filter(l => l && !have.has(l));
+  if (missing.length) appendFileSync(ignore, (current && !current.endsWith('\n') ? '\n' : '') + missing.join('\n') + '\n');
+  return missing;
+}
+
 // Existing starter documents belong to the project. Only update the native memory
 // key, missing ignore entries and the explicit project settings below.
 export function initProject(root: string, learning?: Pick<Settings,'autoLearnEvery'|'autoLearnSmart'|'autoLearnTokenBudget'>): InitResult {
@@ -102,17 +117,7 @@ export function initProject(root: string, learning?: Pick<Settings,'autoLearnEve
   };
   const [markerPath, markerText] = STARTER[STARTER.length - 1];
   for (const [path, text] of STARTER.slice(0, -1)) place(path, text);
-  // .gitignore дополняется, а не заменяется: база со стенограммой не должна попасть в git.
-  // Ссылка .gitignore проверяется до записи (находка проверки Codex v0.6.1): дописывание через
-  // ссылку наружу изменило бы чужой файл. lstat, а не existsSync: висячая ссылка тоже ссылка.
-  const ignore = resolve(base, '.gitignore');
-  let link = false;
-  try { link = lstatSync(ignore).isSymbolicLink(); } catch (e: any) { if (e.code !== 'ENOENT') throw e; }
-  if (link) safePath(base, '.gitignore');
-  const current = existsSync(ignore) ? readFileSync(ignore, 'utf8') : '';
-  const have = new Set(current.split(/\r?\n/).map(l => l.trim()));
-  const missing = lf(gitignore).split(/\r?\n/).map(l => l.trim()).filter(l => l && !have.has(l));
-  if (missing.length) appendFileSync(ignore, (current && !current.endsWith('\n') ? '\n' : '') + missing.join('\n') + '\n');
+  const missing=protectRuntime(base);
   // Save the user's choice before creating the enable marker. CLI init alone never
   // changes learning. Only register a DESIGN.md that this invocation created.
   const design='.memory/DESIGN.md';

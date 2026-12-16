@@ -1,6 +1,7 @@
 import { normalizedRecordText, queryTerms, type Change, type MemoryStore } from './core';
 import { currentUsage } from './usage';
 import { laterUserWording, quoteKey } from './proposals';
+import { wikiLint } from './wiki';
 
 // Local checks nominate pairs for review. They neither decide semantic equivalence
 // nor change the authority of an original, even for an exact match.
@@ -102,6 +103,24 @@ function inspect(store:MemoryStore,id?:string) {
   if(id && !selected) throw new Error(`QUALITY_RECORD: ${id} is missing or retired. Use the ID of a current project record.`);
   return {entries,selected,pairs:related(entries,selected)};
 }
+
+// Keep only counters for the footer. No usage history, previous versions,
+// conversation excerpts or model calls are needed for a routine check.
+export type QualityHealth=ReturnType<typeof qualityHealth>;
+export function qualityHealth(store:MemoryStore) {
+  return store.db.transaction(()=>{
+    const {entries,pairs}=inspect(store);
+    let stale=0,missing=0;
+    for(const {row} of entries) {
+      if(row.staleReasons.length) stale++;
+      if(!store.verifyRecordSource(row.id,row).match) missing++;
+    }
+    const wiki=wikiLint(store);
+    return {stale,missing,conflicts:pairs.conflictCount,duplicates:pairs.mergeCount,
+      wiki:wiki.issues.length,limited:pairs.scanLimited || wiki.truncated};
+  }).deferred();
+}
+
 function evidence(store:MemoryStore,{data:c,version}:{data:Change;version:number}) {
   const s=c.source,original=s.episode ? store.episodeSource(s.episode,s.quote) : undefined;
   const question=s.answers ? store.episode(s.answers) : undefined;
