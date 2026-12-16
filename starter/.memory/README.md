@@ -19,6 +19,6 @@ over the SQLite database, and a script leaves no trace of what was checked.
 
 Neither mnemopi nor a background LLM is needed. memory.backend is off in the starter config; merge
 this setting with existing OMP settings and retain your own provider configuration.
-Seven skills are included in the plugin. Run /project-memory-status to diagnose it.
+Open /huimem to inspect saved records, review history or change project settings.
 Do not load a second copy of the extension. Runtime SQLite is local and gitignored.
 Back it up with WAL after stopping sessions; do not merge SQLite files with Git.

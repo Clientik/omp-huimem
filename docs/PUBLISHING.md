@@ -10,11 +10,11 @@ GitHub release process:
 2. Commit the source and generated dist/index.js together.
 3. Push the repository and tag the release (annotated). Publish a normal release, following the
    user's promotion of 0.9.2 to a full release; use pre-release only when explicitly intended.
-4. Install with `omp plugin install github:Clientik/omp-huimem#v0.12.0`.
+4. Install `github:Clientik/omp-huimem` at the new tag, not the moving `main` branch.
 5. Test installation under an isolated OMP profile/agent directory, not by updating the
    plugin used by the running development session. Native install is user-scoped.
-6. In a disposable project run /huimem init, inspect /huimem and index status, then
-   exercise actual save/recall, Wiki and scoped reads. Resume an older dialogue;
+6. In a disposable project open /huimem. Verify Skip, then choose setup, inspect index
+   status and exercise actual save/recall, Wiki and scoped reads. Resume an older dialogue;
    check both upgrade and 0.6.10 rollback against the same primary database.
 
 GitHub hosting and release creation do not imply npm publication or successful
@@ -31,8 +31,9 @@ The build keeps `@oh-my-pi/pi-coding-agent` external: it is supplied by the OMP 
 not an npm runtime dependency of this package. Standalone fixtures inject agentDir.
 Factory validation must not create project databases or profile permissions.
 
-For each release, publish the existing README/i18n release notes and a compact validation asset;
-never upload authentication files, raw provider traces or private dialogue databases.
+Publish release notes on GitHub Releases with a compact validation asset. Keep the three
+READMEs focused on installation and the project menu; put command details in the guide.
+Never upload authentication files, raw provider traces or private dialogue databases.
 The asset records measured source hashes, timings, context counts, compatibility and
 same-model acceptance outcomes, not an external benchmark ranking.
 

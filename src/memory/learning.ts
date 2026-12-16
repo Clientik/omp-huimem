@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { resolve } from 'node:path';
 import { scrub, type MemoryStore } from './core';
 import type { WikiRecordRef } from './wiki';
@@ -12,11 +12,11 @@ const fail=(code:string,detail:string):never=>{throw new Error(`${code}: ${detai
 type Cursor={position:number;id:string;offset:number;hash:string;complete:boolean};
 type AutoLag={previousPending:number|null;pending:number};
 type State={schema:1;cursor:Cursor|null;reviewedBatches:number;lastPacket:string|null;autoLag?:AutoLag};
-type ReviewAudit={mode:'one'|'all'|'auto';conflictAttempts:number;skippedReports?:number};
+type ReviewAudit={mode:'one'|'all'|'auto';conflictAttempts:number;skippedReports?:number;skippedProposals?:number};
 export type LearningSource={id:string;role:'user'|'assistant';time:string;offset:number;endOffset:number;length:number;hash:string;text:string;contextBefore:string};
 export type LearningPacket={id:string|null;sources:LearningSource[];characters:number;characterLimit:number;sourceLimit:number;coverageIsNotEvidence:true};
 type WriteCounts={created:number;updated:number;reused:number};
-export type LearningReceipt={id:string;time:string;outcome:'recorded'|'nothing-durable';summary:string;records:WikiRecordRef[];sources:Omit<LearningSource,'text'|'contextBefore'>[];inputHash:string;writes?:WriteCounts;conflictAttempts?:number;skippedReports?:number};
+export type LearningReceipt={id:string;time:string;outcome:'recorded'|'nothing-durable';summary:string;records:WikiRecordRef[];sources:Omit<LearningSource,'text'|'contextBefore'>[];inputHash:string;writes?:WriteCounts;conflictAttempts?:number;skippedReports?:number;skippedProposals?:number};
 export type LearningCompletion={id:string;outcome:'recorded'|'nothing-durable';summary:string;records?:WikiRecordRef[]};
 const nonnegative=(value:unknown):value is number=>typeof value==='number' && Number.isSafeInteger(value) && value>=0;
 const digestPattern=/^[a-f0-9]{64}$/;
@@ -39,6 +39,7 @@ function isReceipt(value:unknown):value is LearningReceipt {
     && Array.isArray(value.sources) && value.sources.every(isSourceRef) && Array.isArray(value.records) && value.records.every(isRef)
     && (value.conflictAttempts===undefined || nonnegative(value.conflictAttempts))
     && (value.skippedReports===undefined || nonnegative(value.skippedReports))
+    && (value.skippedProposals===undefined || nonnegative(value.skippedProposals))
     && (value.writes===undefined || (object(value.writes) && nonnegative(value.writes.created) && nonnegative(value.writes.updated)
       && nonnegative(value.writes.reused) && value.writes.reused<=value.records.length));
 }
@@ -127,7 +128,7 @@ function pendingSources(store:MemoryStore,cursor:Cursor|null) {
   return count.n+(cursor && !cursor.complete ? 1 : 0);
 }
 const lagDelta=(lag:AutoLag)=>lag.previousPending===null ? null : lag.pending-lag.previousPending;
-// The footer and launch gate only need the last two observations, not a queue scan.
+// The adaptive launch gate only needs the last two observations, not a queue scan.
 export function learningDelta(store:MemoryStore) {
   const {autoLag}=readState(store);
   return autoLag ? lagDelta(autoLag) : null;
@@ -139,7 +140,8 @@ function backlog(store:MemoryStore,{cursor,autoLag}:State) {
 export function learningStatus(store:MemoryStore) {
   const state=readState(store);
   anchor(store,state.cursor,false);
-  return {...backlog(store,state),reviewedBatches:state.reviewedBatches,lastPacket:state.lastPacket,coverageIsNotEvidence:true as const};
+  return {...backlog(store,state),reviewedBatches:state.reviewedBatches,lastPacket:state.lastPacket,
+    reviewInProgress:learningBusy(store),coverageIsNotEvidence:true as const};
 }
 export function learningNext(store:MemoryStore) {return packet(store).view;}
 
@@ -177,7 +179,7 @@ export function learningPreview(store:MemoryStore) {
 
 // Freeze only the high-water mark, never the source text or a SQLite transaction.
 // Each later offer revalidates the live cursor. Concurrent appends wait for the next command.
-export function learningQueue(store:MemoryStore) {
+function learningQueue(store:MemoryStore) {
   const {position}=store.db.query('SELECT COALESCE(MAX(rowid),0) AS position FROM episodes').get() as {position:number};
   const through={position,offset:Number.MAX_SAFE_INTEGER};
   let previous:string|null=null;
@@ -188,6 +190,35 @@ export function learningQueue(store:MemoryStore) {
     previous=view.id;
     return view;
   };
+}
+
+// One main-agent review per project. Only the launch is transactional: normal
+// work can still commit while the model runs. A slow live owner never times out.
+const OWNER='learning.v1.owner';
+export function learningBusy(store:MemoryStore) {
+  const row=store.db.query<{value:string},[string]>('SELECT value FROM meta WHERE key=?').get(OWNER);
+  if(!row) return false;
+  const pid=Number(row.value.split(':',1)[0]);
+  if(!Number.isSafeInteger(pid) || pid<=0) return fail('LEARN_STATE','invalid review owner');
+  if(pid===process.pid) return true;
+  try {process.kill(pid,0);return true;}
+  catch(error) {
+    if((error as NodeJS.ErrnoException).code==='ESRCH') return false;
+    if((error as NodeJS.ErrnoException).code==='EPERM') return true;
+    throw error;
+  }
+}
+
+export function openReview(store:MemoryStore,mode:ReviewAudit['mode'],showTotal:boolean) {
+  return store.db.transaction(()=>{
+    if(learningBusy(store)) return;
+    const next=mode==='all' ? learningQueue(store) : ()=>learningNext(store);
+    const first=next(),total=showTotal && first.id ? pendingSources(store,readState(store).cursor) : 0;
+    if(!first.id && mode!=='one') return {first,next,total};
+    const owner=process.pid+':'+randomUUID();
+    store.db.query('INSERT OR REPLACE INTO meta(key,value) VALUES(?,?)').run(OWNER,owner);
+    return {first,next,total,release:()=>store.db.query('DELETE FROM meta WHERE key=? AND value=?').run(OWNER,owner)};
+  }).immediate();
 }
 
 export function learningRead(store:MemoryStore,id:string):LearningReceipt & {found:true;coverageIsNotEvidence:true} | {id:string;found:false} {
@@ -210,7 +241,7 @@ export function learningReport(store:MemoryStore) {
     anchor(store,state.cursor,true);
     let reviewedBatches=0, recordedBatches=0, nothingDurableBatches=0, unmeasuredBatches=0;
     let created=0,updated=0,reused=0,characters=0;
-    let conflictAttempts=0,unmeasuredConflictBatches=0,skippedReports=0;
+    let conflictAttempts=0,unmeasuredConflictBatches=0,skippedReports=0,skippedProposals=0;
     const rows=store.db.prepare<{key:string;value:string},[string]>('SELECT key,value FROM meta WHERE key GLOB ?');
     try {
       for(const row of rows.iterate(RECEIPT_PREFIX+'*')) {
@@ -221,13 +252,14 @@ export function learningReport(store:MemoryStore) {
         if(receipt.conflictAttempts===undefined) unmeasuredConflictBatches++;
         else conflictAttempts+=receipt.conflictAttempts;
         skippedReports+=receipt.skippedReports ?? 0;
+        skippedProposals+=receipt.skippedProposals ?? 0;
         if(!receipt.writes) {unmeasuredBatches++;continue;}
         created+=receipt.writes.created;updated+=receipt.writes.updated;reused+=receipt.writes.reused;
       }
     } finally {rows.finalize();}
     if(reviewedBatches!==state.reviewedBatches) fail('LEARN_STATE','receipt count disagrees with the learning cursor');
     return {reviewedBatches,recordedBatches,nothingDurableBatches,unmeasuredBatches,characters,created,updated,reused,
-      conflictAttempts,unmeasuredConflictBatches,skippedReports,...backlog(store,state),
+      conflictAttempts,unmeasuredConflictBatches,skippedReports,skippedProposals,...backlog(store,state),
       note:'Acknowledged packets only. Writes count versions, reuse counts existing versions cited. Conflict attempts were blocked before confirmation; not necessarily unresolved. Coverage is not evidence.'};
   }).deferred();
 }
@@ -277,7 +309,8 @@ export function learningComplete(store:MemoryStore,input:LearningCompletion,sign
     }
     const receipt:LearningReceipt={id:input.id,time:new Date().toISOString(),outcome:input.outcome,summary:input.summary,records,
       ...(writes ? {writes:writeCounts(writes,records)} : {}),
-      ...(audit ? {conflictAttempts:audit.conflictAttempts,skippedReports:audit.skippedReports ?? 0} : {}),
+      ...(audit ? {conflictAttempts:audit.conflictAttempts,skippedReports:audit.skippedReports ?? 0,
+        skippedProposals:audit.skippedProposals ?? 0} : {}),
       sources:current.view.sources.map(({text:_,contextBefore:__,...source})=>source),inputHash};
     const state:State={schema:1,cursor:current.after,reviewedBatches:current.state.reviewedBatches+1,lastPacket:input.id};
     // Measure the tail *after* successive automatic confirmations, including arrivals

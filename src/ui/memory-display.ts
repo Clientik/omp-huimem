@@ -101,12 +101,12 @@ export class MemoryFooter {
     this.clearLine?.();
     this.clearLine = undefined;
   }
-  show(ctx: ExtensionContext, records: number, proposals: number, flags: string, idle: string, lag = 0, pause?: string) {
+  show(ctx: ExtensionContext, records: number, flags: string, automatic: boolean, lag = 0, pause?: string) {
     const ui = ctx.ui;
     const tui = ctx.hasUI && ctx.mode === 'tui';
     const color = (tone: Tone, text: string) => tui && ui.theme?.fg ? ui.theme.fg(tone, text) : text;
     const brand = color('accent', 'huimem') + ' ';
-    const counts = `${records} rec` + (proposals ? ' · ' + color('warning', `${proposals} proposed`) : '');
+    const idle = `${records} rec · ` + (automatic ? color('success','auto') : color('muted','auto off'));
     const alert = (lag > 0 ? ' · ' + color('warning', `lag +${lag}`) : '')
       + (pause ? ' · ' + color('warning', `! ${pause}`) : '');
     const warnings = (tui && this.checkpointMissing ? ' · ' + color('warning', '! no checkpoint') : '')
@@ -123,15 +123,15 @@ export class MemoryFooter {
       }
     };
     const redraw = () => {
-      if (!p) body = counts + alert + idle + warnings;
+      if (!p) body = idle + alert + warnings;
       else {
         const state = p.finished ? (p.finished.acknowledged ? color('success', '✓') : color('warning', '!')) + ' ' : '';
-        const coverage = p.total ? `${p.done}/${p.total} msg` + (p.partial ? ' partial' : '') : 'empty queue';
+        const coverage = p.total ? `${p.done}/${p.total} msg` + (p.partial ? ' partial' : ` · ${Math.floor(100*p.done/p.total)}%`) : 'empty queue';
         const step = p.finished ? `${p.finished.left} left` : color('accent', p.stage);
         const code = this.issues.keys().next().value;
         const issue = code ? ' · ' + color('warning', `! ${code}`) : '';
         body = `${state}${p.mode} #${p.packet}${issue} · ${coverage} · ` + color(p.saved ? 'success' : 'muted', `${p.saved} saved`)
-          + ` · ${step}${alert}${warnings} · ${counts}`;
+          + ` · ${step}${alert}${warnings}`;
       }
       paint();
     };

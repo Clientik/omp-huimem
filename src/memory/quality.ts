@@ -1,5 +1,6 @@
 import { normalizedRecordText, queryTerms, type Change, type MemoryStore } from './core';
 import { currentUsage } from './usage';
+import { laterUserWording, quoteKey } from './proposals';
 
 // Local checks nominate pairs for review. They neither decide semantic equivalence
 // nor change the authority of an original, even for an exact match.
@@ -33,7 +34,7 @@ function previous(store:MemoryStore,row:Row) {
 const common=/(?<!\p{L})(?:the|and|for|from|with|not|never|only|must|что|как|для|или|при|это|без|только|если|нельзя)(?!\p{L})/giu;
 function describe(row:Row) {
   const text=normalizedRecordText(row.data.text);
-  return {row,text,terms:new Set(queryTerms(text.replace(common,' ')).filter(t=>!/^\d+$/.test(t))),signs:signals(text)};
+  return {row,text,quote:quoteKey(row.data.source.quote),terms:new Set(queryTerms(text.replace(common,' ')).filter(t=>!/^\d+$/.test(t))),signs:signals(text)};
 }
 type Entry=ReturnType<typeof describe>;
 function compare(a:Entry,b:Entry) {
@@ -41,7 +42,9 @@ function compare(a:Entry,b:Entry) {
   if(x.exceptionTo===y.id || y.exceptionTo===x.id || x.exceptionTo!==y.exceptionTo || (x.topic && y.topic && x.topic!==y.topic)) return;
   if(JSON.stringify(x.when?.paths)!==JSON.stringify(y.when?.paths)) return;
   const exact=a.text===b.text,topic=!!x.topic && x.topic===y.topic;
-  if(!exact && !topic) {
+  if(x.source.answers!==y.source.answers) return;
+  const overlap=x.source.episode && x.source.episode===y.source.episode && (a.quote.includes(b.quote) || b.quote.includes(a.quote));
+  if(!exact && !topic && !overlap) {
     let shared=0;
     for(const term of a.terms) if(b.terms.has(term)) shared++;
     // Two shared stems, and at least two thirds of the combined vocabulary
@@ -49,18 +52,22 @@ function compare(a:Entry,b:Entry) {
     if(shared<2 || 3*shared<a.terms.size+b.terms.size) return;
   }
   const reasons=differences(a.signs,b.signs);
+  if((overlap || exact) && a.quote!==b.quote) for(const reason of differences(signals(a.quote),signals(b.quote)))
+    if(!reasons.includes(reason)) reasons.push(reason);
   if((x.status==='rejected')!==(y.status==='rejected')) reasons.push('rejection');
   if(topic && !exact) reasons.push('same decision topic');
-  if(!reasons.length && (x.kind!==y.kind || a.row.staleReasons.length || b.row.staleReasons.length)) return;
+  if(!reasons.length && !overlap && (x.kind!==y.kind || a.row.staleReasons.length || b.row.staleReasons.length)) return;
   return {conflict:!!reasons.length,pair:{ids:[x.id,y.id],versions:[a.row.version,b.row.version],
-    reasons:reasons.length ? reasons : [exact?'same text':'similar terms']}};
+    reasons:reasons.length ? reasons : [overlap ? (a.quote===b.quote?'same quote':'overlapping quotes') : exact?'same text':'similar terms']}};
 }
-function related(entries:Entry[],selected?:Entry) {
+type Comparison=NonNullable<ReturnType<typeof compare>>;
+function related(entries:Entry[],selected?:Entry,visit?:(a:Entry,b:Entry,result:Comparison)=>void) {
   const conflicts:Pair[]=[],mergeCandidates:Pair[]=[];
   let conflictCount=0,mergeCount=0,scanLimited=false;
   const add=(a:Entry,b:Entry)=>{
     const result=compare(a,b);
     if(!result) return;
+    if(visit) {visit(a,b,result);return;}
     const list=result.conflict ? conflicts : mergeCandidates;
     if(result.conflict) conflictCount++;else mergeCount++;
     if(list.length<SAMPLE) list.push(result.pair);
@@ -83,6 +90,7 @@ function related(entries:Entry[],selected?:Entry) {
       };
       for(const term of entry.terms) index(term);
       if(entry.row.data.topic) index('topic:'+entry.row.data.topic);
+      if(entry.row.data.source.episode) index('episode:'+entry.row.data.source.episode);
       for(const candidate of candidates) add(candidate,entry);
     }
   }
@@ -159,5 +167,68 @@ export function qualityReport(store:MemoryStore,id?:string) {
       evidence:evidence(store,selected.row),verification:store.verifyRecord(selected.row.id)},
       ...pairs,sourceChecks,sourceCheckCount,changes,changeCount,sampleLimit:SAMPLE,
       note:'Review candidates, not verdicts. Compare sources and scope before any merge. Changes may be intentional. Usage is for current versions in retained receipts; unobserved means no delivery or explicit ID read, not useless. No automatic changes. /huimem quality review <id> asks the session model.'};
+  }).deferred();
+}
+
+// Keep the report a projection of the current registry. No stored groups,
+// inferred decisions, expirations or extra model turn.
+type Candidate={ref:string;status:string;sameQuote:boolean;relation:'conflicts'|'supersedes'|'corroborates'|'duplicate';reason:string};
+const priority={conflicts:0,supersedes:1,corroborates:2,duplicate:3};
+const pin=({id,version}:Row)=>`${id}@${version}`;
+function origin(store:MemoryStore,row:Row) {
+  const {episode,quote}=row.data.source;
+  if(!episode) return {role:'file',position:0,time:'',valid:store.verifyRecord(row.id).match===true};
+  const original=store.db.query<{role:string;position:number;time:string;found:number},[string,string]>(
+    'SELECT role,rowid AS position,time,instr(text,?) AS found FROM episodes WHERE id=?').get(quote,episode);
+  return {role:original?.role ?? 'unknown',position:original?.position ?? 0,time:original?.time ?? '',valid:!!original?.found};
+}
+
+export function proposalReport(store:MemoryStore,page=1) {
+  return store.db.transaction(()=>{
+    const entries=store.inspectRecords().filter(row=>row.data.status!=='retired').map(describe);
+    const sources=new Map(entries.map(({row})=>[row.id,origin(store,row)]));
+    const groups=new Map<string,string[]>(),byOrigin:Record<string,number>={},byKind:Record<string,number>={};
+    const drafts=entries.filter(e=>e.row.data.status==='proposed').map(({row})=>{
+      const {id,version,data:c}=row,source=sources.get(id)!;
+      const keys=[c.source.episode && 'episode:'+c.source.episode,c.topic && 'topic:'+c.topic].filter((k):k is string=>!!k);
+      for(const key of keys) {
+        const refs=groups.get(key);
+        if(!refs) groups.set(key,[pin(row)]);else if(refs.length<4) refs.push(pin(row));
+      }
+      byOrigin[source.role]=(byOrigin[source.role] ?? 0)+1;
+      byKind[c.kind]=(byKind[c.kind] ?? 0)+1;
+      return {id,version,ref:pin(row),kind:c.kind,origin:source.role,priority:c.kind==='decision' && source.role==='user',
+        stale:!!row.staleReasons.length || !source.valid,keys,data:c,candidates:[] as Candidate[]};
+    });
+    const byId=new Map(drafts.map(d=>[d.id,d]));
+    const consider=(a:Entry,b:Entry,{pair,conflict}:Comparison)=>{
+      const item=byId.get(a.row.id);
+      if(!item) return;
+      const other=b.row.data,from=sources.get(a.row.id)!,to=sources.get(b.row.id)!;
+      const later=to.role==='user' && from.valid && from.position>0 && to.position>from.position && to.time>=from.time;
+      const independent=later || (to.role==='file' && other.source.path!==item.data.source.path);
+      const confirmed=to.valid && !b.row.staleReasons.length && (other.status==='active' || other.status==='accepted');
+      let relation:Candidate['relation']='duplicate';
+      if(conflict) relation='conflicts';
+      else if(confirmed && later && other.status==='accepted' && item.kind==='decision' && a.text===b.text) relation='supersedes';
+      else if(confirmed && independent && a.text===b.text && quoteKey(other.text)===b.quote) relation='corroborates';
+      const list=item.candidates;
+      const sameQuote=!!other.source.episode && other.source.episode===item.data.source.episode && a.quote===b.quote;
+      list.push({ref:pin(b.row),status:other.status,sameQuote,relation,reason:pair.reasons.join(', ')});
+      list.sort((x,y)=>Number(y.sameQuote)-Number(x.sameQuote) || priority[x.relation]-priority[y.relation]);
+      if(list.length>3) list.pop();
+    };
+    const {scanLimited}=related(entries,undefined,(a,b,result)=>{consider(a,b,result);consider(b,a,result);});
+    // inspectRecords is already in ID order; stable partition keeps pages repeatable.
+    drafts.sort((a,b)=>Number(b.priority)-Number(a.priority));
+    const offset=(page-1)*SAMPLE;
+    const items=drafts.slice(offset,offset+SAMPLE).map(({keys,data,...item})=>({
+      ...item,text:data.text.slice(0,160),episode:data.source.episode,topic:data.topic,laterUserEpisode:laterUserWording(store,data),
+      group:[...new Set(keys.flatMap(k=>groups.get(k)!))].filter(ref=>ref!==item.ref).slice(0,3),
+    }));
+    return {page,pages:Math.ceil(drafts.length/SAMPLE),perPage:SAMPLE,items,scanLimited,
+      counts:{proposed:drafts.length,decisions:byKind.decision ?? 0,byOrigin,byKind,
+        stale:drafts.filter(d=>d.stale).length,withCandidates:drafts.filter(d=>d.candidates.length).length},
+      note:'Possible matches, not verdicts. Groups share a source or topic. Compare scope, refusals and original evidence; no records changed.'};
   }).deferred();
 }

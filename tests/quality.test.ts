@@ -1,9 +1,9 @@
 import { expect, test } from 'bun:test';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { MemoryStore, type Change } from '../src/memory/core';
-import { qualityReport, qualityReviewInput } from '../src/memory/quality';
+import { proposalReport, qualityReport, qualityReviewInput } from '../src/memory/quality';
 
 function fixture(fn:(s:MemoryStore)=>void) {
   const dir=mkdtempSync(join(tmpdir(),'huimem-quality-')),s=new MemoryStore(dir);
@@ -73,4 +73,77 @@ test('an explicit user exception is not reported as a duplicate or a reversing v
   const report=qualityReport(s);
   expect(report.conflicts).toEqual([]);expect(report.mergeCandidates).toEqual([]);
   expect(qualityReviewInput(s,'exception').selected.exceptionTo).toBe('base');
+}));
+
+test('one user message groups different proposals but never corroborates itself or erases a condition',()=>fixture(s=>{
+  const phrase='Use this scene for rendering tests',full=phrase+' only if the preview is enabled.';
+  const quote=phrase+'.',episode=s.capture('user','user',`${quote} ${full}`);
+  const draft=(id:string,text:string,q:string)=>({id,kind:'fact',status:'proposed',text,expectedVersion:0,source:{episode,quote:q}});
+  s.commit('work',[
+    {...draft('rule','Graphics test scene',quote),kind:'decision',status:'accepted',rationale:quote},
+    draft('alias','Test map',phrase),draft('conditional','Test map',full),
+  ],'One source.');
+  const [alias,conditional]=proposalReport(s).items;
+  expect(alias).toMatchObject({ref:'alias@1',origin:'user',group:['conditional@1']});
+  expect(alias.candidates).toContainEqual(expect.objectContaining({ref:'rule@1',relation:'duplicate'}));
+  expect(conditional.candidates).toContainEqual(expect.objectContaining({ref:'alias@1',relation:'conflicts',reason:expect.stringContaining('condition')}));
+  expect(alias.candidates.some(c=>c.relation==='corroborates')).toBe(false);
+  expect(qualityReport(s,'alias').mergeCandidates.some(pair=>pair.ids.includes('rule'))).toBe(true);
+  expect(s.current('alias')?.source.quote).toBe(phrase);
+}));
+
+test('a date added to one summary does not hide a shared quotation, and matching summaries cannot hide an original veto',()=>fixture(s=>{
+  const phrase='This map is for graphics tests',quote=phrase+'.';
+  const episode=add(s,'rule','16.12.2026. A scene for graphics tests.',quote,{kind:'decision',status:'accepted',rationale:quote});
+  const text='A scene for graphics tests.';
+  add(s,'alias',text,quote,{status:'proposed',source:{episode,quote:phrase}});
+  add(s,'different',text,'Do not use this map for graphics tests.');
+  const {candidates}=proposalReport(s).items[0];
+  expect(candidates.find(c=>c.ref==='rule@1')).toMatchObject({status:'accepted',sameQuote:true,reason:'numbers'});
+  expect(candidates.find(c=>c.ref==='different@1')).toMatchObject({relation:'conflicts',reason:'negation'});
+}));
+
+test('independent evidence must be verified, fresh and later for dialogue; a refusal is never support',()=>fixture(s=>{
+  const text='Keep backups offline.',file=join(s.root,'policy.txt');
+  add(s,'prior',text);
+  const episode=s.capture('chat','assistant',text);
+  const draft={id:'idea',kind:'fact',text,status:'proposed',expectedVersion:0,source:{episode,quote:text}};
+  s.commit('idea',[draft],'Candidate only.');
+  writeFileSync(file,text);
+  s.commit('file',[{...draft,id:'policy',status:'active',source:s.fileSource('policy.txt',text)}],'Checked file.');
+  const source={episode:s.capture('later','user',text,{deduplicate:false}),quote:text};
+  s.commit('later',[{...draft,id:'confirmed',status:'active',source}],'Later statement.');
+  add(s,'veto',text,'Never keep backups offline.',{kind:'decision',status:'rejected',rationale:'Never keep backups offline.'});
+  const inspect=()=>proposalReport(s).items[0];
+  const item=inspect();
+  expect(item.origin).toBe('assistant');
+  expect(item.candidates.filter(c=>c.relation==='corroborates').map(c=>c.ref).sort()).toEqual(['confirmed@1','policy@1']);
+  expect(item.candidates.find(c=>c.ref==='veto@1')?.relation).toBe('conflicts');
+  writeFileSync(file,'Policy changed.');
+  expect(inspect().candidates.some(c=>c.ref==='policy@1' && c.relation==='corroborates')).toBe(false);
+  expect(s.current('idea')).toMatchObject({status:'proposed',version:1});
+}));
+
+test('a later user verdict can supersede a draft; stale files and page boundaries stay visible without writes',()=>fixture(s=>{
+  const text='Use local storage.';
+  add(s,'zz',text,text,{kind:'decision',status:'proposed',topic:'storage',rationale:text});
+  const user=s.capture('later','user',text,{deduplicate:false});
+  s.commit('later',[{id:'choice',kind:'decision',topic:'storage',status:'accepted',rationale:text,text,expectedVersion:0,
+    source:{episode:user,quote:text}}],'User chose.');
+  const file=join(s.root,'old.txt');
+  writeFileSync(file,'First value.');
+  s.commit('file',[{id:'file',kind:'fact',status:'proposed',expectedVersion:0,text:'First value.',source:s.fileSource('old.txt','First value.')}],'Candidate.');
+  writeFileSync(file,'Changed.');
+  for(let i=0;i<10;i++) add(s,'p'+i,`Isolated ${i}`,undefined,{status:'proposed'});
+  const reader=new MemoryStore(s.root,{readOnly:true});
+  try {
+    const before=s.db.query('PRAGMA data_version').get();
+    const first=proposalReport(reader),second=proposalReport(reader,2);
+    expect(first.counts).toMatchObject({proposed:12,decisions:1,stale:1});
+    expect(first.items[0]).toMatchObject({id:'zz',priority:true,candidates:[{ref:'choice@1',relation:'supersedes'}]});
+    expect(first.items.find(i=>i.id==='file')).toMatchObject({origin:'file',stale:true});
+    expect([...first.items,...second.items].map(i=>i.id)).toEqual(['zz','file',...Array.from({length:10},(_,i)=>'p'+i)]);
+    expect(proposalReport(reader,3).items).toEqual([]);
+    expect(s.db.query('PRAGMA data_version').get()).toEqual(before);
+  }finally{reader.close();}
 }));

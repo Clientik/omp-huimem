@@ -151,6 +151,12 @@ function fileQuote(text:string, quote:string) {
   }
   return text.slice(start,end);
 }
+// Both terminal views count the same current versions. Filter after picking the
+// latest version: archiving must not bring back the previous draft.
+const visibleVersions = `FROM versions v JOIN
+  (SELECT id, MAX(version) version FROM versions GROUP BY id) n USING (id, version)
+  WHERE json_extract(v.data, '$.status') <> 'retired'`;
+
 export class MemoryStore {
   db: Database;
   private closed = false;
@@ -511,16 +517,10 @@ export class MemoryStore {
     return id;
   }
   episode(id: string) { return this.db.query('SELECT * FROM episodes WHERE id=?').get(id) as any; }
-  // Последнее сообщение пользователя, где цитата стоит дословно: куратор называет слова, ID
-  // сообщения находит код. Сообщения ассистента здесь не ищутся: принятое из них не вырастет.
-  userEpisodeQuoting(quote: string): string | null {
-    const row = this.db.query("SELECT id FROM episodes WHERE role='user' AND instr(text,?)>0 ORDER BY time DESC LIMIT 1").get(quote) as {id:string}|null;
-    return row?.id ?? null;
-  }
-  // Ответ ассистента не раньше since с этой цитатой: основание proposed-процедуры — собственные
+  // Ответ ассистента этого же запроса с этой цитатой: основание proposed-процедуры — собственные
   // слова агента в этом запросе, а не старый разговор о похожем. Возвращает точный отрезок ответа.
-  assistantEpisodeQuoting(quote: string, since: string): { id: string; quote: string } | null {
-    const rows = this.db.query("SELECT id,text FROM episodes WHERE role='assistant' AND time>=? ORDER BY time DESC LIMIT 50").all(since) as {id:string;text:string}[];
+  assistantEpisodeQuoting(quote: string, run: string): { id: string; quote: string } | null {
+    const rows = this.db.query("SELECT id,text FROM episodes WHERE role='assistant' AND session=? ORDER BY rowid DESC LIMIT 50").all(run) as {id:string;text:string}[];
     for (const row of rows) {
       const exact = markdownQuote(row.text, quote);
       if (exact) return { id: row.id, quote: exact };
@@ -650,6 +650,22 @@ export class MemoryStore {
       else if(actual!==c.source.hash) reasons.push(`source ${c.source.path} changed`);
     }
     return reasons;
+  }
+  visibleCounts() {
+    return this.db.query<{records:number;drafts:number},[]>(
+      `SELECT COUNT(*) records, COUNT(*) FILTER (WHERE json_extract(v.data, '$.status')='proposed') drafts ${visibleVersions}`
+    ).get()!;
+  }
+  recentRecords(offset:number, limit:number, draftsOnly=false) {
+    // Only check files and dependencies for the page the user actually opens.
+    return this.db.transaction(()=>{
+      const rows=this.db.query<{id:string},[number,number]>(
+        `SELECT v.id ${visibleVersions} ${draftsOnly?"AND json_extract(v.data, '$.status')='proposed'":''}
+         ORDER BY v.rowid DESC LIMIT ? OFFSET ?`
+      ).all(limit,offset);
+      const authority=this.authority();
+      return rows.map(({id})=>this.current(id,()=>authority)!);
+    }).deferred();
   }
   // Последние версии всех записей: нужен переносу ADR, чтобы сопоставить документ с решением.
   latestRecords() {
@@ -964,6 +980,7 @@ export class MemoryStore {
     if (scrub(s.quote) !== s.quote) throw new Error('SECRET_PATTERN');
     if(c.reconsiderWhen!==undefined && (c.status!=='rejected' || !c.reconsiderWhen.trim() || !s.quote.includes(c.reconsiderWhen)))
       throw new Error('RECONSIDER_SOURCE_REQUIRED');
+    let assistant=false;
     if (s.episode) {
       const e = this.episode(s.episode);
       // ЗАМЕРЕНО 2026-10-19 на модели ai1: отказ предлагал только текущее сообщение, а слова,
@@ -971,9 +988,10 @@ export class MemoryStore {
       // сообщение и сослаться на него явно — назван не был, и минута ушла на то, чтобы дойти
       // до него самой. Тот же класс, что исправлен в 0.6.9 для вопросов.
       if (!e || !e.text.includes(s.quote)) throw new Error('SOURCE: quote absent in selected message. Copy an exact excerpt and do not paraphrase it: origin="user" quotes the CURRENT user message only. If the words are in an earlier message, find it with episodes query=<text> role=user and cite it as source={origin:"episode",episode:"<ID>",quote:"<exact words>"}.');
+      assistant=e.role==='assistant';
       if (verdict(c) && e.role !== 'user') throw new Error('USER_SOURCE_REQUIRED');
       if (verdict(c) && !s.quote.includes(c.rationale!)) throw new Error('RATIONALE_SOURCE_REQUIRED: rationale must be an exact excerpt of source.quote; put interpretation in text or mark the decision proposed');
-      if (e.role === 'assistant' && ['active','accepted'].includes(c.status)) throw new Error('SOURCE: assistant inference must be proposed');
+      if (assistant && ['active','accepted'].includes(c.status)) throw new Error('SOURCE: assistant inference must be proposed');
       // answers — сообщение, на которое пользователь отвечал. Нумерованный ответ («2. Это
       // репозиторий») без вопроса не доказывает ничего, а вопрос задаёт ассистент, поэтому
       // здесь ровно его сообщение, и оно должно быть РАНЬШЕ ответа.
@@ -1005,6 +1023,7 @@ export class MemoryStore {
         if (d.id === c.id) throw new Error('INVALID_DEPENDENCIES: a record cannot depend on itself');
       }
     }
+    return assistant;
   }
   // scope.task — ID задачи, к которой относится сводка; без него берётся единственная задача среди
   // изменений. scope.branch — ветка git на момент записи, только для диагностики: ветка не задача.
@@ -1026,7 +1045,7 @@ export class MemoryStore {
     // добавить сводку) по прежней expectedVersion и дважды получила VERSION_CONFLICT. Повтор того же
     // содержимого — не конфликт: новой версии нет, запись названа в unchanged, сводка сохраняется.
     // Другое содержимое по устаревшей версии по-прежнему конфликт: чужое исправление не затирается.
-    const unchanged: string[] = [];
+    const unchanged:string[]=[], skippedProposals:string[]=[];
     let decisionReview:ReturnType<typeof reviewDecisions>|undefined;
     this.mutate(changes.length?'records':'metadata',()=>this.db.transaction(() => {
       const {hash:authorityHash,policyHash} = this.authority();
@@ -1038,17 +1057,30 @@ export class MemoryStore {
         return {...c,dependsOn:[...(c.dependsOn ?? []),{id:c.exceptionTo}]};
       });
       for (const c of changes) {
-        this.validate(c);
+        const assistant=this.validate(c);
         // Для версии и существования записи свежесть не нужна: latestRow не хеширует канонические файлы.
         const latest = this.latestRow(c.id), version = latest?.version ?? 0;
         if (version !== c.expectedVersion) {
           if (latest && version === c.expectedVersion + 1 && sameContent(latest.data, c)) { unchanged.push(c.id); continue; }
           throw new Error('VERSION_CONFLICT: ' + c.id);
         }
+        if(scope.review) {
+          if((latest?.data.status==='proposed' && c.status==='retired') || (latest?.data.status==='retired' && c.status==='proposed'))
+            throw new Error(`PROPOSAL_ARCHIVE: ${c.id}`);
+          // A link is not evidence. Only a reusable procedure with a real file
+          // pin survives as a new assistant draft. pin() checks that file below.
+          if(!latest && assistant && c.status==='proposed' &&
+            !(c.kind==='procedure' && c.dependsOn?.some(d=>'path' in d && typeof d.path==='string'))) {
+            skippedProposals.push(c.id);
+            continue;
+          }
+        }
         if(c.kind==='decision' || (latest && verdict(latest.data))) decisions=true;
-        for (const link of c.links ?? []) if (!this.latestRow(link) && !changes.some(x => x.id === link)) throw new Error('MISSING_LINK');
       }
+      if(skippedProposals.length) changes=changes.filter(c=>!skippedProposals.includes(c.id));
       const fresh = changes.filter(c => !unchanged.includes(c.id));
+      for (const c of fresh) for (const link of c.links ?? [])
+        if (!changes.some(x => x.id === link) && !this.latestRow(link)) throw new Error(`MISSING_LINK: ${link}`);
       if(decisions) decisionReview=reviewDecisions(fresh,this.snapshotRecords(),(next,old)=>{
         if(!next.source.episode || !old.source.episode) return false;
         return !!this.db.query(`SELECT 1 FROM episodes n, episodes o WHERE n.id=? AND o.id=? AND n.role='user'
@@ -1094,7 +1126,45 @@ export class MemoryStore {
       this.probe();
     }).immediate());
     return { saved: changes.length - unchanged.length, ...(unchanged.length ? { unchanged } : {}),
+      ...(skippedProposals.length ? {skippedProposals} : {}),
       ...(decisionReview?.length ? {decisionReview} : {}), checkpoint: run, projection: this.sync() };
+  }
+  // Archive even stale drafts without re-pinning their original evidence.
+  // A concurrent edit to any selected version aborts the entire batch.
+  retireProposals(refs: { id: string; version: number }[]) {
+    if (!Array.isArray(refs) || !refs.length || refs.length > 30) throw new Error('PROPOSAL_REFS: archive needs 1–30 exact id@version pins');
+    if (refs.some(r => !r || typeof r.id !== 'string' || !/^[a-zA-Z0-9_.:/-]{1,100}$/.test(r.id) || !Number.isSafeInteger(r.version) || r.version < 1))
+      throw new Error('PROPOSAL_REFS: each pin needs a valid id and a positive whole version');
+    const pinned = new Set(refs.map(r => r.id));
+    if (pinned.size !== refs.length) throw new Error('DUPLICATE_ID: one pin per record id');
+    const retired: { id: string; version: number }[] = [];
+    this.mutate('records', () => this.db.transaction(() => {
+      const required = readSettings(this.root).required;
+      const targets = refs.map(r => {
+        const row = this.latestRow(r.id);
+        if (!row) throw new Error(`PROPOSAL_NOT_FOUND: ${r.id}`);
+        if (row.version !== r.version) throw new Error(`VERSION_CONFLICT: ${r.id} is at version ${row.version}; reread it`);
+        if (row.data.status !== 'proposed') throw new Error(`NOT_PROPOSED: ${r.id} v${r.version} is ${row.data.status}`);
+        if (required.includes(r.id)) throw new Error(`PROPOSAL_REQUIRED: ${r.id} is required; /huimem unrequire ${r.id} first`);
+        return { ref: r, data: row.data };
+      });
+      // Запись, закреплённая на предложении, не должна молча стать STALE из-за архива:
+      // её архивируют вместе с основанием либо не архивируют основание вовсе.
+      for (const latest of this.latestRecords()) {
+        if (latest.data.status==='retired' || pinned.has(latest.id)) continue;
+        for (const d of latest.data.dependsOn ?? [])
+          if ('id' in d && pinned.has(d.id)) throw new Error(`PROPOSAL_DEPENDENT: ${latest.id} depends on ${d.id}; archive it too or leave both`);
+      }
+      const time = new Date().toISOString();
+      for (const { ref, data } of targets) {
+        this.db.query('INSERT INTO versions VALUES (?,?,?,?)')
+          .run(ref.id, ref.version + 1, JSON.stringify({ ...data, expectedVersion: ref.version, status: 'retired' }), time);
+        retired.push({ id: ref.id, version: ref.version + 1 });
+      }
+      stageProjection(this.db);
+      this.probe();
+    }).immediate());
+    return { retired, projection: this.sync() };
   }
   private snapshotRecords():CachedRecord[] {
     this.checkRevision();
@@ -1122,7 +1192,7 @@ export class MemoryStore {
   // required — явный список ID, заданный пользователем через /huimem require; модель его не меняет.
   // authority можно передать уже вычисленным за этот ход: хеш канонических файлов не пересчитывается повторно.
   recallDetailed(query: string, budget = 6000, required: string[] = [], authority: { hash: string; policyHash: string } = this.authority(),
-    options: {automatic?:boolean;scope?:'personal'|'session';review?:ReviewReads} = {}): RetrievalResult {
+    options: {automatic?:boolean;scope?:'personal'|'session';review?:ReviewReads;userSources?:ReadonlyMap<string,string>} = {}): RetrievalResult {
     budget = Math.max(0, Math.min(12000, budget));
     const rows=this.snapshotRecords();
     // ЗАМЕРЕНО 2026-09-14 (tests/memory-scenarios.ts, task-displacement): подстрочное совпадение
@@ -1142,9 +1212,13 @@ export class MemoryStore {
       const stale = staleBecause.length > 0;
       const own=row.own;
       const matches=terms.map((term,i)=>own.some(word=>admittedMatch(term,word,automatic,exactTerms[i])));
-      const score = matches.reduce((n, matched) => n + Number(matched), 0);
+      // The short review query can miss a curator's quote near the end of a
+      // message. Match only the actual slice, without changing proposal priority.
+      const inPacket=!!(c.source.episode && options.userSources?.get(c.source.episode)?.includes(c.source.quote));
+      const score = matches.reduce((n, matched) => n + Number(matched), Number(inPacket));
       const exactScore = exactWords.reduce((n, word) => n + (own.includes(word) ? 1 : 0), 0);
       const matchBasis = score > 0 ? [
+        ...(inPacket ? ['match:source'] : []),
         ...(matchesField(row.recordWords) ? ['match:record'] : []),
         ...(matchesField(row.quoteWords) ? ['match:quote'] : []),
         ...(matchesField(row.pathWords) ? ['match:path'] : []),

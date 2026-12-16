@@ -6,12 +6,14 @@ import type { LearningPacket } from './learning';
 // latest version and its dependencies. One exact ID always requests full detail.
 export class ReviewReads {
   readonly query: string;
+  readonly userSources = new Map<string,string>();
   private readonly shown = new Map<string,{version:number;call:string}>();
 
   constructor(packet: LearningPacket) {
     // Use the existing automatic retrieval budget. Bound matching work even for
     // a 12k-character packet, and give every source a chance to match.
     this.query = packet.sources.map(s=>s.text.slice(0,120).split(/\s+/,6).join(' ')).join(' ');
+    for (const s of packet.sources) if (s.role==='user') this.userSources.set(s.id,s.text);
   }
   retain(messages: readonly {role:string;toolCallId?:string}[], compacted: boolean) {
     if (!this.shown.size) return;

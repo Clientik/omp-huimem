@@ -5,11 +5,11 @@ import type { AdaptiveBudget } from '../memory/adaptive';
 import { apply, audit } from '../memory/adr-audit';
 import { initProject } from '../memory/starter';
 import { diagnoseMemory, formatDoctor } from '../memory/doctor';
-import { PLUGIN_VERSION, upgradeNotes } from '../memory/version';
+import { PLUGIN_VERSION } from '../memory/version';
 import { MemoryStore } from '../memory/core';
-import { learningPreview, learningReport, learningStatus } from '../memory/learning';
+import { learningBusy, learningPreview, learningReport, learningStatus } from '../memory/learning';
 import { usageReport } from '../memory/usage';
-import { qualityReport, qualityReviewInput } from '../memory/quality';
+import { qualityReport, qualityReviewInput, proposalReport } from '../memory/quality';
 import { recoverProjection } from '../memory/projection';
 
 // Два способа управления поверх одного ядра run(): экран настроек в интерактивном терминале
@@ -23,6 +23,7 @@ import { recoverProjection } from '../memory/projection';
 export type CommandDeps = {
   deployed: (ctx: any) => boolean;
   notEnabled: string;
+  reportStatus: (ctx: any) => void;
   switchedOn: (ctx: any) => boolean;
   setEnabled: (ctx: any, value: boolean) => Settings;
   takeLearnHint: (ctx: any, cfg?: Settings) => string | undefined;
@@ -57,14 +58,18 @@ const AUTO: { name: string; key: AutoKey; label: string; cost: string }[] = [
   { name: 'curator', key: 'curator', label: 'Curator', cost: 'After an unsaved turn and before compaction, one side request of the session model proposes records; quotes are checked by code, records stay proposed. One extra model request per such turn.' },
   { name: 'journal', key: 'journal', label: 'Work journal', cost: 'Code records todo progress, changed files, failed commands and passed checks from tool calls; the next run sees them when no checkpoint was saved. No model calls.' },
   { name: 'files', key: 'fileNotes', label: 'File notes', cost: 'At first read/edit: linked records, tasks due, scoped decisions and prior check recoveries from the work journal. No model calls.' },
-  { name: 'reminders', key: 'reminders', label: 'Save reminders', cost: 'CONTEXT_NEARLY_FULL in the block before compaction; CHECKPOINT_MISSING and LEARN_SUGGESTED notifications.' },
-  { name: 'status', key: 'statusLine', label: 'Status line', cost: 'Records, proposals and review progress in the OMP footer. Ctrl+O expands review calls.' },
+  { name: 'reminders', key: 'reminders', label: 'Save reminders', cost: 'Context, missing checkpoint, queue growth and learning reminders.' },
+  { name: 'status', key: 'statusLine', label: 'Status line', cost: 'Memory and review progress in the OMP footer. Ctrl+O expands review calls.' },
 ];
 const autoOn = (cfg: Settings, key: AutoKey) => key === 'curator' ? cfg.curator !== 'off' : cfg[key];
 const autoPatch = (key: AutoKey, on: boolean): Partial<Settings> => key === 'curator' ? { curator: on ? 'auto' : 'off' } : { [key]: on };
 // Проверка полноты: каждая настройка автоматики названа в AUTO.
 if (AUTOMATION.some(key => !AUTO.some(a => a.key === key))) throw new Error('AUTO must list every automation setting');
 
+// A choice in the interactive menu, NOT a change to the default settings of existing projects.
+const recommended = { autoLearnEvery: AUTO_LEARN.default, autoLearnSmart: true, autoLearnTokenBudget: 3_000_000 };
+const reviewCost = `Extra turns of this model review saved messages. Soft budget: ${recommended.autoLearnTokenBudget/1_000_000}M tokens per session, including cache.`;
+const mapPrompt = 'Use the initmem skill to map this project from its actual code. Do not invent decisions or configure architecture rules without my agreement.';
 const LEARN_COST = 'One main-agent turn per packet. Enter N for every N requests; smart N ignores acknowledgements and may trigger earlier on 3 files, a completed phase, recovered check or 6000 characters. Off by default.';
 const LEARN_USAGE = `Usage: /huimem auto learn on [N] | smart [N] | adaptive N TOKENS | off (N=${AUTO_LEARN.min}–${AUTO_LEARN.max}, default ${AUTO_LEARN.default}). ${LEARN_COST} Adaptive halves N on backlog growth. Session budget includes cache; checked before each packet, not a hard cap.`;
 function learnLabel(cfg: Settings) {
@@ -75,7 +80,8 @@ function learnLabel(cfg: Settings) {
 
 const HELP = [
   'Usage:',
-  '  /huimem init         enable memory in this project: create missing starter files, never overwrite',
+  '  /huimem              open the project menu (text status outside the terminal)',
+  '  /huimem init         add missing starter files and disable native OMP memory in this project where possible',
   '  /huimem off          switch memory off in this project: no block, no capture, no commits',
   '  /huimem on           switch it back on',
   '  /huimem pause        block commits in this project for this OMP process',
@@ -88,12 +94,14 @@ const HELP = [
   '  /huimem usage           project deliveries, explicit rereads and stale versions; not proof of influence',
   '  /huimem quality [id]    check proposal load, overlap and possible source conflicts locally; no changes',
   '  /huimem quality review <id>   ask the session model once to compare a record with its evidence, without tools or writes',
+  '  /huimem proposals [page]   inspect draft sources, possible matches and stale evidence; no changes',
+  '  /huimem proposals archive id@version[,...]   archive exactly these proposals: status retired, never deleted; terminal only, asks first',
   '  /huimem learn stop   stop continuous review after the current packet (Esc interrupts the turn)',
   `  /huimem auto learn on [N] | smart [N] | adaptive N TOKENS | off    ${LEARN_COST} Default N=${AUTO_LEARN.default}.`,
   '  /huimem curator on|off   side request of the session model that proposes missed records (default on)',
   '  /huimem auto [<name>|all on|off]   automation: ' + AUTO.map(a => a.name).join(', ') + '; all on never opts in to learning',
   '  /huimem learn status inspect the review backlog without a model turn',
-  '  /huimem              memory state for this project',
+  '  /huimem status       project health as JSON',
   '  /huimem recall <N>   recall budget in characters (' + LIMITS.recallBudget.min + '–' + LIMITS.recallBudget.max + ')',
   '  /huimem limit <N>    injected context limit in characters (' + LIMITS.injectionLimit.min + '–' + LIMITS.injectionLimit.max + ')',
   '  /huimem arch         architecture rules and the check result',
@@ -121,6 +129,27 @@ const OMP_KEYS: [string, string][] = [
   ['compaction.supersedeReads', 'true supersedes an earlier read of the same file'],
 ];
 
+const previewText=(text:string)=>text.replace(/[\s\p{Cc}]+/gu,' ').trim().slice(0,120);
+
+function proposalList({counts,page,pages,items,scanLimited}:ReturnType<typeof proposalReport>) {
+  const lines=[`Proposals: ${counts.proposed} · ${counts.decisions} decisions · ${counts.stale} stale · ${counts.withCandidates} with matches · page ${page}/${pages}`];
+  if(scanLimited) lines.push('Common terms limited the comparison. Use /huimem quality <id> for a focused check.');
+  for(const item of items) {
+    lines.push(`${item.ref} · ${item.origin}/${item.kind}${item.stale?' · STALE':''} · ${previewText(item.text)}`);
+    const hints=item.candidates.map(c=>{
+      const match=c.relation==='conflicts' ? `check ${c.reason}` : `${c.relation}?`;
+      return `${c.sameQuote?'same quote, ':''}${match}: ${c.ref} (${c.status})`;
+    });
+    if(item.laterUserEpisode) hints.push(`same wording: user episode ${item.laterUserEpisode}`);
+    if(item.group.length) hints.push('related: '+item.group.join(', '));
+    if(hints.length) lines.push('  '+hints.join(' · '));
+  }
+  if(!items.length) return counts.proposed ? `No proposals on page ${page}. Last page: /huimem proposals ${pages}.` : 'No pending proposals.';
+  lines.push('Matches are leads, not proof. /huimem quality <id> · /huimem proposals archive id@version'
+    +(page<pages ? ` · Next: /huimem proposals ${page+1}` : ''));
+  return lines.join('\n');
+}
+
 export function registerSettingsCommand(pi: any, deps: CommandDeps) {
   const send = (text: string) =>
     // OMP can queue ordinary custom rows as steers during prompt teardown, even
@@ -131,6 +160,16 @@ export function registerSettingsCommand(pi: any, deps: CommandDeps) {
     const reader=new MemoryStore(root,{readOnly:true});
     try {return inspect(reader);} finally {reader.close();}
   }
+  const hasHistory = (ctx:any) => existsSync(resolve(ctx.cwd,'.memory/runtime/state.sqlite'));
+
+  function initialize(ctx:any, choice?:'auto'|'memory') {
+    const r=initProject(ctx.cwd,choice==='auto' ? recommended : choice==='memory'
+      ? {autoLearnEvery:0,autoLearnSmart:false,autoLearnTokenBudget:0} : undefined);
+    const registered=r.registeredDesign ? 'Canonical set: added .memory/DESIGN.md, the design document this init created, so the block lists it.' : '';
+    const merge=r.differs.filter(p=>['AGENTS.md','.omp/config.yml','.omp/RULES.md'].includes(p));
+    return {...r,registered,merge};
+  }
+
   async function reviewQuality(ctx:any,id:string,say:(text:string)=>unknown) {
     if(deps.subagent(ctx)) return say('MAIN_AGENT_REQUIRED: only the main session can review requirements.');
     if(reviewingQuality || deps.learnState().review || ctx.isIdle?.()===false || ctx.hasPendingMessages?.())
@@ -153,10 +192,56 @@ export function registerSettingsCommand(pi: any, deps: CommandDeps) {
     } finally {reviewingQuality=false;}
   }
 
+  async function archiveProposals(ctx:any,selection:string,say:(text:string)=>unknown) {
+    if(!ctx.hasUI || ctx.mode!=='tui' || typeof ctx.ui?.confirm!=='function')
+      return say('PROPOSAL_ARCHIVE: archiving needs an interactive terminal. Run /huimem proposals archive id@version in an OMP session.');
+    const blocked=()=>{
+      if(deps.subagent(ctx)) return 'MAIN_AGENT_REQUIRED: only the main session can archive proposals.';
+      if(deps.commitsPaused(ctx)) return 'COMMITS_PAUSED: use /huimem resume before archiving proposals.';
+      if(reviewingQuality || deps.learnState().review || ctx.isIdle?.()===false || ctx.hasPendingMessages?.())
+        return 'Finish the current request or learning review before archiving proposals.';
+    };
+    const reason=blocked();
+    if(reason) return say(reason);
+    const refs:{id:string;version:number}[]=[];
+    for(const item of selection.split(',')) {
+      const pin=item.trim().match(/^([a-zA-Z0-9_.:/-]{1,100})@([1-9]\d*)$/);
+      if(!pin || !Number.isSafeInteger(Number(pin[2]))) return say('PROPOSAL_REFS: use exact id@version pins from /huimem proposals.');
+      if(refs.length===30) return say('PROPOSAL_REFS: archive at most 30 proposals at once.');
+      if(refs.some(ref=>ref.id===pin[1])) return say('DUPLICATE_ID: one pin per record id.');
+      refs.push({id:pin[1],version:Number(pin[2])});
+    }
+    const root=ctx.cwd,session=ctx.sessionManager?.getSessionId?.();
+    const preview=readProject(root,reader=>{
+      if(learningBusy(reader)) throw new Error('LEARN_BUSY: finish the project review before archiving proposals.');
+      return refs.map(({id,version})=>{
+        const record=reader.current(id);
+        const state=!record ? 'no such record' : record.version!==version ? `now at version ${record.version}`
+          : record.status!=='proposed' ? `already ${record.status}` : undefined;
+        if(state) throw new Error(`Nothing archived: ${id}@${version} — ${state}. Reread /huimem proposals.`);
+        return `  ${id}@${version} — ${previewText(record!.text)}`;
+      });
+    });
+    if(!await ctx.ui.confirm('Archive proposals','Retire these proposals (status retired, never deleted):\n'+preview.join('\n')))
+      return say('Archiving cancelled; nothing changed.');
+    if(ctx.cwd!==root || ctx.sessionManager?.getSessionId?.()!==session || !deps.deployed(ctx) || !deps.switchedOn(ctx))
+      return say('The session or project changed while you were answering; nothing archived.');
+    const changed=blocked();
+    if(changed) return say(changed);
+    const s:MemoryStore=deps.store(ctx);
+    if(learningBusy(s)) return say('LEARN_BUSY: finish the project review before archiving proposals.');
+    const {projection}=s.retireProposals(refs);
+    deps.refreshStatus(ctx);
+    const warning=projection.state==='pending' || projection.state==='conflict'
+      ? ` Readable registry ${projection.state}. Do not repeat the archive. ${projection.error ?? 'Use /huimem sync.'}` : '';
+    return say(`Archived: ${selection}. Status retired; /huimem proposals shows the rest.`+warning);
+  }
+
   // Одно ядро для подкоманд и экрана настроек: экран вызывает те же действия, поэтому
   // проверки пределов, require и init не расходятся между двумя способами управления.
   async function run(verb: string | undefined, value: string | undefined, ctx: any, say: (text: string) => unknown = send) {
     if (verb === 'help' || verb === '--help') return say(HELP);
+    if (verb === 'status') return deps.reportStatus(ctx);
     if (verb==='personal') {
       if (value!=='on' && value!=='off')
         return say(`Personal memory is ${await deps.personalEnabled() ? 'ON' : 'OFF'} in this OMP profile. Usage: /huimem personal on|off. Only this human command changes permission.`);
@@ -174,12 +259,27 @@ export function registerSettingsCommand(pi: any, deps: CommandDeps) {
       if(verb==='quality' && id && !/^[a-zA-Z0-9_.:/-]{1,100}$/.test(id)) return say('Usage: /huimem quality [id] or /huimem quality review <id>');
       if(!deps.deployed(ctx)) return say(deps.notEnabled);
       if(!deps.switchedOn(ctx)) return say('PROJECT_MEMORY_OFF: use /huimem on before reading diagnostics.');
-      if(!existsSync(resolve(ctx.cwd,'.memory/runtime/state.sqlite'))) return say('No project history yet. No packets or retrieval receipts.');
+      if(!hasHistory(ctx)) return say('No project history yet. No packets or retrieval receipts.');
       try {
         if(review) return await reviewQuality(ctx,id!,say);
         const result=readProject(ctx.cwd,reader=>verb==='quality' ? qualityReport(reader,id)
           : verb==='usage' ? usageReport(reader) : value==='preview' ? learningPreview(reader) : learningReport(reader));
         return say(JSON.stringify(result,null,2));
+      } catch(error) {return say(String(error));}
+    }
+    if (verb === 'proposals') {
+      const parts = value?.trim().split(/\s+/).filter(Boolean) ?? [];
+      const isArchive = parts[0] === 'archive';
+      if (isArchive ? parts.length !== 2 : parts.length > 1 || (parts[0] !== undefined && !/^[1-9]\d*$/.test(parts[0])))
+        return say('Usage: /huimem proposals [page] or /huimem proposals archive id@version[,id@version...] (page = positive whole number)');
+      if (!deps.deployed(ctx)) return say(deps.notEnabled);
+      if (!deps.switchedOn(ctx)) return say('PROJECT_MEMORY_OFF: use /huimem on before reading proposals.');
+      if (!hasHistory(ctx))
+        return say(isArchive ? 'No project memory yet; nothing to archive.' : 'No project history yet; nothing to review.');
+      try {
+        if(isArchive) return await archiveProposals(ctx,parts[1],say);
+        const report=readProject(ctx.cwd,reader=>proposalReport(reader,parts[0] ? Number(parts[0]) : 1));
+        return say(ctx.hasUI && ctx.mode==='tui' ? proposalList(report) : JSON.stringify(report,null,2));
       } catch(error) {return say(String(error));}
     }
     if (verb==='learn') {
@@ -216,10 +316,10 @@ export function registerSettingsCommand(pi: any, deps: CommandDeps) {
       const want = verb === 'on';
       if (deps.switchedOn(ctx) === want) return say(`Memory is already ${want ? 'on' : 'off'} in this project.`);
       const cfg = deps.setEnabled(ctx, want);
-      if (!want) return say(`Memory is OFF from the next message: no memory block, no recorded messages, no commits. Saved records and files stay untouched; /huimem on restores it. File: ${SETTINGS_PATH}`);
+      if (!want) return say('Memory is OFF. Saved records and settings stay here. Open /huimem to resume.');
       // OMP can replace a simultaneous ui.notify with the command result. Render one reply.
       return say([
-        `Memory is ON from the next message: the block is injected again, messages are recorded and project_memory works. File: ${SETTINGS_PATH}`,
+        'Memory is ON from the next message. Your project settings are unchanged.',
         deps.takeLearnHint(ctx, cfg),
       ].filter(Boolean).join('\n'));
     }
@@ -255,7 +355,7 @@ export function registerSettingsCommand(pi: any, deps: CommandDeps) {
           autoLearnTokenBudget:adaptive ? Number(tokens) : 0});
         if(saved.autoLearnEvery!==cfg.autoLearnEvery || saved.autoLearnSmart!==cfg.autoLearnSmart || saved.autoLearnTokenBudget!==cfg.autoLearnTokenBudget) deps.resetLearnCount();
         deps.refreshStatus(ctx);
-        return say(`${learnLabel(saved)}. ${LEARN_COST}`);
+        return say(say===send ? `${learnLabel(saved)}. ${LEARN_COST}` : learnLabel(saved));
       }
       const targets = name === 'all' ? AUTO : AUTO.filter(a => a.name === name);
       if (!targets.length || interval || (state !== 'on' && state !== 'off'))
@@ -274,22 +374,8 @@ export function registerSettingsCommand(pi: any, deps: CommandDeps) {
     if (verb === 'init') {
       const wasEnabled = deps.deployed(ctx);
       let r;
-      try { r = initProject(ctx.cwd); } catch (e) { return say('Init failed: ' + String(e)); }
-      const merge = r.differs.filter(p => ['AGENTS.md', '.omp/config.yml', '.omp/RULES.md'].includes(p));
-      // ЗАМЕРЕНО 2026-10-19 на тестовом проекте с моделью ai1: стартовый набор СОЗДАЁТ
-      // .memory/DESIGN.md, но канонический набор его не содержит, и блок при этом называет свой
-      // перечень полным. Та же нестыковка в живом HUICAD потребовала ручного /huimem include.
-      // Регистрируем только файл, созданный этим init: в проекте с записями добавление набора
-      // один раз помечает их STALE, и решать это пользователю, а не команде.
-      const design = '.memory/DESIGN.md';
-      let registered = '';
-      if (r.created.includes(design)) {
-        const current = readSettings(ctx.cwd);
-        if (!current.documents.includes(design)) {
-          writeSettings(ctx.cwd, { documents: [...current.documents, design] });
-          registered = `Canonical set: added ${design}, the design document this init created, so the block lists it.`;
-        }
-      }
+      try { r = initialize(ctx); } catch (e) { return say('Init failed: ' + String(e)); }
+      const {merge,registered}=r;
       // Нативная память OMP строит свой блок системного промпта при создании сессии (sdk.ts:3998 в
       // OMP 18.12.6), поэтому выключение целиком действует с нового окна.
       const native = r.ompMemory.state === 'set'
@@ -500,7 +586,7 @@ export function registerSettingsCommand(pi: any, deps: CommandDeps) {
       return say(`Required: ${saved.required.join(', ')}. ${value} v${record.version} is delivered every turn from the next one; if the budget cannot hold it, the memory block names it. File: ${SETTINGS_PATH}`);
     }
 
-    if (verb) return say(`Unknown subcommand: ${verb}\n\n` + HELP);
+    if (verb) return say(`Unknown subcommand: ${verb}. Open /huimem for the menu or /huimem help for the command reference.`);
 
     // Без аргументов — состояние.
     const on = deps.switchedOn(ctx);
@@ -563,85 +649,100 @@ export function registerSettingsCommand(pi: any, deps: CommandDeps) {
   }
 
   pi.registerCommand('huimem', {
-    description: 'huimem project memory: settings screen, or subcommands (/huimem help)',
+    description: 'Set up project memory, see what was saved or change auto learning',
     handler: async (args: any, ctx: any) => {
       const [verb, ...rest] = String(args ?? '').trim().split(/\s+/).filter(Boolean);
       // Экран открывается только в интерактивном терминале; в RPC, -p и json остаётся текст.
-      if (!verb && ctx?.hasUI && ctx?.mode === 'tui' && typeof ctx.ui?.select === 'function') return settingsScreen(ctx);
+      if (!verb && ctx?.hasUI && ctx?.mode === 'tui' && typeof ctx.ui?.select === 'function') {
+        try { return await settingsScreen(ctx); }
+        catch (error) { return ctx.ui.notify('huimem: '+String(error),'error'); }
+      }
       return run(verb, rest.join(' ') || undefined, ctx);
     },
   });
 
-  // Экран настроек: пункт показывает текущее значение, Enter меняет его или выполняет действие.
-  // Esc закрывает. Изменения идут через run(), поэтому пределы и проверки те же, что у подкоманд.
+  // Menu results are human consent for the displayed project and session only.
+  function sessionGuard(ctx:any) {
+    const root=ctx.cwd, id=ctx.sessionManager?.getSessionId?.();
+    return () => {
+      if (root!==ctx.cwd || id!==ctx.sessionManager?.getSessionId?.())
+        throw new Error('Project or session changed. Reopen /huimem in the intended project.');
+    };
+  }
+  const canDraft = (ui:any) => typeof ui.setEditorText==='function' && ui.getEditorText?.()==='';
+  function prepareMap(ctx:any) {
+    if (canDraft(ctx.ui)) ctx.ui.setEditorText(mapPrompt);
+    else ctx.ui.notify('Your input was kept. When ready, ask the agent to use initmem to map this project.','info');
+  }
+  async function setup(ctx:any) {
+    const ui=ctx.ui;
+    if (deps.subagent(ctx)) return ui.notify('Open /huimem in the main session to set up project memory.','warning');
+    const choice=await select(ctx,`huimem · ${ctx.cwd} · Add project files and disable native OMP memory here?`,[
+      {label:'Enable with auto learning (recommended)',description:reviewCost},
+      {label:'Enable memory only',description:'Save and recall without reviewing history. The curator may still request drafts from this model.'},
+      {label:'Skip',description:'Leave this project untouched. You can reopen /huimem later.'},
+    ]);
+    if (choice!==0 && choice!==1) return;
+    if (deps.deployed(ctx)) return ui.notify('Memory was set up in another window. Reopen /huimem to see its settings.','warning');
+    const r=initialize(ctx,choice===0?'auto':'memory');
+    const ready=`Memory enabled · Auto learning: ${choice===0?'ON':'OFF'}`;
+    const hint=deps.takeLearnHint(ctx);
+    const notes=[
+      hint ? 'Memory enabled. '+hint : ready+'. Work as usual from your next message.',
+      r.ompMemory.state==='manual' ? "Check .omp/config.yml: native memory could not be disabled. Set memory.backend: 'off' manually."
+        : r.ompMemory.state==='set' ? 'Native OMP memory turns off fully in a new window.' : '',
+      r.merge.length ? `Kept existing ${r.merge.join(', ')}. Check for any missing starter rules.` : '',
+    ].filter(Boolean);
+    if (canDraft(ui)) {
+      const map=await select(ctx,`huimem · ${ready} · Map the project now?`,[
+        {label:'Prepare project map',description:'Put a request to inspect the code in the editor. Review it and press Enter to send.'},
+        {label:'Skip',description:'Continue working normally. You can prepare the map later from More.'},
+      ]);
+      if (map===0 && deps.deployed(ctx) && deps.switchedOn(ctx)) prepareMap(ctx);
+    }
+    ui.notify(notes.join('\n'),r.ompMemory.state==='manual'?'warning':'info');
+  }
+
   async function settingsScreen(ctx: any) {
-    const ui = ctx.ui;
-    const note = (text: string) => ui.notify(text, 'info');
-    let cursor = 0;
+    const ui=ctx.ui;
+    let cursor=0;
     for (;;) {
-      if (!deps.deployed(ctx)) {
-        const enable = 'Enable memory in this project';
-        const personal=await deps.personalEnabled();
-        const personalLabel=`Personal memory: ${personal ? 'ON' : 'OFF'}`;
-        const pick = await ui.select(`huimem · ${ctx.cwd} · memory is OFF here`, [
-          { label: enable, description: 'Creates missing starter files (.memory, .omp, AGENTS.md, .gitignore lines). Existing files are never overwritten.' },
-          {label:personalLabel,description:'Explicit profile-owned opt-in; works without creating project memory. Enter toggles permission.'},
-          { label: 'Close', description: 'Memory stays off; nothing is created.' },
+      if (!deps.deployed(ctx)) return setup(ctx);
+      const cfg=readSettings(ctx.cwd);
+      if (!cfg.enabled) {
+        const resume=await select(ctx,`huimem · Memory off · ${ctx.cwd}`,[
+          {label:'Resume memory',description:`Keep existing records and settings. Auto learning: ${cfg.autoLearnEvery?'ON (extra model turns)':'OFF'}.`},
+          {label:'Skip',description:'Keep memory off. Nothing will be recorded.'},
         ]);
-        if (pick===personalLabel) {await run('personal',personal ? 'off' : 'on',ctx,note);continue;}
-        if (pick !== enable) return;
-        await run('init', undefined, ctx);
-        continue;
+        if (resume===0) await run('on',undefined,ctx);
+        return;
       }
-      const cfg = readSettings(ctx.cwd);
-      let records = '?', view = 'unavailable';
-      // Пока память выключена, экран её не открывает: база не создаётся и не читается.
-      if (!cfg.enabled) { records = 'off'; view = 'off'; }
-      else try { const st = deps.store(ctx).status(); records = String(st.records); view = st.projection.state; }
-      catch (e) { view = 'ERROR: ' + String(e); }
-      const health = deps.health();
-      const hidden = cfg.enabled && deps.toolHidden();
-      // Главный экран — повседневное: включить, проверить, курировать. Всё остальное работает
-      // со значениями по умолчанию и лежит в подменю, ничего не удалено.
+      let records='0', view='empty', problem=deps.health();
+      if (hasHistory(ctx)) try {
+        const snapshot=readProject(ctx.cwd,s=>({count:s.visibleCounts().records,view:s.status().projection.state}));
+        records=String(snapshot.count);
+        view=snapshot.view;
+        if (view==='conflict'||view==='pending') problem=`RECORDS.md: ${view}`;
+      } catch (error) { records='?'; problem=String(error); }
+      const hidden=deps.toolHidden();
+      if (hidden) problem='project_memory unavailable';
+      const check:MenuItem=['Check memory',problem || 'Check sources, records and project rules without changing them.',
+        async()=>{await run(hidden?'omp':'doctor',undefined,ctx);return true;}];
       const items: MenuItem[] = [
-        [`Memory: ${cfg.enabled ? 'ON' : 'OFF'}`,
-          'Enter switches project memory off or on. Off means no memory block, no recorded messages and no commits; saved records stay.',
-          async () => { await run(cfg.enabled ? 'off' : 'on', undefined, ctx, note); }],
-        ['Check memory', hidden ? 'WARNING: project_memory is not available in this session. Shows the cause and the fix.'
-          : 'Inspect sources, required records and task drift; no repairs.',
-          async () => { await run(hidden ? 'omp' : 'doctor', undefined, ctx); return true; }],
-        ['Learning and Wiki', 'Review one packet, the current backlog, or inspect progress without a model turn.',
-          async () => subScreen(ctx,'Learning · one main-agent turn per packet',async()=>[
-            ['Learning status','Pending sources, active review and auto interval. No model call.',
-              async()=>{await run('learn','status',ctx);return true;}],
-            ['Preview queue','Count packets, original text and repeated context without a model call.',
-              async()=>{await run('learn','preview',ctx);return true;}],
-            ['Curate Wiki from sources','Review one packet. Summaries never become evidence.',
-              async()=>{await run('learn',undefined,ctx);return true;}],
-            ['Review up to N packets','Limit the number of main-agent turns. New arrivals wait.',
-              async()=>{const n=await ui.input('Maximum packets (positive integer)','10');if(!n?.trim()) return;await run('learn','all '+n.trim(),ctx);return true;}],
-            ['Review all pending sources','One turn per packet until the initial queue ends. This can spend many tokens. Esc interrupts.',
-              async()=>{await run('learn','all',ctx);return true;}],
-            ['Stop continuous review','Finish the current packet without starting another.',
-              async()=>{await run('learn','stop',ctx,note);}],
-            ['Learning report','Results recorded at completion, not a measure of correctness.',
-              async()=>{await run('learn','report',ctx);return true;}],
-            ['Check memory quality','Find proposals, similar records and possible contradictions locally. No changes or model call.',
-              async()=>{await run('quality',undefined,ctx);return true;}],
-            ['Review a requirement','Send one record and its evidence to the session model for advice. No tools or changes.',
-              async()=>{const id=await ui.input('Record ID to review with the session model');if(!id?.trim()) return;await run('quality','review '+id.trim(),ctx);return true;}],
-          ])],
-        [`Automation: ${AUTO.filter(a => autoOn(cfg, a.key)).length+(cfg.autoLearnEvery ? 1 : 0)}/${AUTO.length+1} on`,
-          'Auto learning, curator, work journal, file notes, save reminders and status line: what runs by itself and what it costs.',
-          async () => automationScreen(ctx)],
-        ['Advanced settings', 'Limits, required records, commits pause, personal memory, architecture rules, ADR migration.',
-          async () => advancedScreen(ctx)],
-        ['Diagnostics', 'Search index, readable registry, last memory block, OMP settings that affect memory.',
-          async () => diagnosticsScreen(ctx, view)],
+        ...(problem?[check]:[]),
+        ['What was saved','Browse recent records and their sources. Drafts are not decisions.',async()=>savedScreen(ctx)],
+        [`Auto learning: ${cfg.autoLearnEvery?'ON':'OFF'}`,'Change automatic reviews or catch up on saved messages.',async()=>learningScreen(ctx)],
+        ['More','Check memory, prepare a project map, or adjust settings.',()=>moreScreen(ctx,check,view)],
+        ['Disable memory','Stop recording and recall for this project. Saved data stays.',async()=>{
+          const guard=sessionGuard(ctx);
+          if (!await ui.confirm('Disable project memory?',`Stop capturing messages and using project memory in ${ctx.cwd}? Your records and settings stay.`)) return;
+          guard();
+          await run('off',undefined,ctx);
+          return true;
+        }],
         ['Close', 'Esc also closes.', async () => true],
       ];
-      const title = `huimem · ${ctx.cwd} · ${cfg.enabled ? records + ' records' : 'memory OFF'}`
-        + (hidden ? ' · project_memory unavailable' : '') + (health ? ' · ' + health : '');
+      const title=`huimem · ${records} records`+(deps.commitsPaused(ctx)?' · saving paused':'')+(problem?' · '+problem:'')+` · ${ctx.cwd}`;
       const index = await pickItem(ctx, title, items, cursor);
       if (index < 0) return;
       cursor = index;
@@ -649,10 +750,125 @@ export function registerSettingsCommand(pi: any, deps: CommandDeps) {
     }
   }
 
+  function moreScreen(ctx:any, check:MenuItem, view:string) {
+    return subScreen(ctx,'More',async()=>[
+      check,
+      ['Prepare project map','Draft a request to inspect this project. Press Enter in the editor to send it.',async()=>{prepareMap(ctx);return true;}],
+      ['Learning and Wiki','Review messages, inspect drafts and check saved requirements.',()=>reviewOptions(ctx)],
+      ['Automation','Curator, journal, file notes, reminders, status line and custom learning intervals.',()=>automationScreen(ctx)],
+      ['Advanced settings','Limits, required records, saving, personal memory and architecture rules.',()=>advancedScreen(ctx)],
+      ['Diagnostics','Search index, readable registry, last memory block and OMP settings.',()=>diagnosticsScreen(ctx,view)],
+    ]);
+  }
+
+  function reviewOptions(ctx:any) {
+    return subScreen(ctx,'Learning and Wiki · one main-agent turn per packet',async()=>[
+      ['Learning status','Pending sources, active review and auto interval. No model call.',
+        async()=>{await run('learn','status',ctx);return true;}],
+      ['Preview queue','Count packets, original text and repeated context without a model call.',
+        async()=>{await run('learn','preview',ctx);return true;}],
+      ['Curate Wiki from sources','Review one packet. Summaries never become evidence.',
+        async()=>{await run('learn',undefined,ctx);return true;}],
+      ['Review up to N packets','Limit the number of main-agent turns. New arrivals wait.',async()=>{
+        const guard=sessionGuard(ctx);
+        const n=await ctx.ui.input('Maximum packets (positive integer)','10');
+        if (!n?.trim()) return;
+        guard();
+        await run('learn','all '+n.trim(),ctx);
+        return true;
+      }],
+      ['Review all pending sources','Preview the number of model turns before starting.',()=>reviewSaved(ctx)],
+      ['Stop continuous review','Finish the current packet without starting another.',
+        async()=>{await run('learn','stop',ctx,text=>ctx.ui.notify(text,'info'));}],
+      ['Learning report','Results recorded at completion, not a measure of correctness.',
+        async()=>{await run('learn','report',ctx);return true;}],
+      ['Check memory quality','Find proposals, similar records and possible contradictions locally.',
+        async()=>{await run('quality',undefined,ctx);return true;}],
+      ['Review a requirement','Choose one record for advice from the current model. No tools or changes.',()=>savedScreen(ctx,'quality')],
+      ['Review proposals','Inspect tentative records and possible matches. No changes or model call.',
+        async()=>{await run('proposals',undefined,ctx);return true;}],
+      ['Archive a proposal','Choose a draft. You will be asked to confirm before archiving.',()=>savedScreen(ctx,'archive')],
+    ]);
+  }
+
+  async function savedScreen(ctx:any, action:'inspect'|'archive'|'quality'='inspect'):Promise<boolean> {
+    const size=8;
+    let offset=0;
+    for (;;) {
+      if (!deps.deployed(ctx) || !deps.switchedOn(ctx)) return true;
+      const archive=action==='archive';
+      const page=hasHistory(ctx) ? readProject(ctx.cwd,s=>({...s.visibleCounts(),rows:s.recentRecords(offset,size,archive)})) : undefined;
+      if (!page || !(archive?page.drafts:page.records)) {
+        ctx.ui.notify(archive?'No drafts to archive.':'No records yet. Work normally, or ask the agent to remember a decision and its reason.','info');
+        return true;
+      }
+      const {rows,records,drafts}=page;
+      const total=archive?drafts:records;
+      const heading=archive?'Archive a proposal':action==='quality'?'Review with the current model':'What was saved';
+      const hint=archive?'Enter to preview':action==='quality'?'Enter to request a model review':'Enter to see the source';
+      const items:MenuItem[]=rows.map((r,i)=>{
+        const status=r.status==='proposed'?'draft':r.status;
+        const label=`${offset+i+1}. ${r.staleReasons?'STALE · ':''}${status} · ${previewText(r.text)}`;
+        return [label,`${r.kind} · ${hint}`,async()=>{
+          if (archive) await run('proposals',`archive ${r.id}@${r.version}`,ctx);
+          else if (action==='quality') await run('quality','review '+r.id,ctx);
+          else send([`${r.kind} · ${status} · ${r.id}@${r.version}`, r.text,
+            ...(r.staleReasons??[]).map(reason=>'STALE: '+reason),
+            `Source: ${r.source.path??'conversation'}\n${r.source.quote}`].join('\n'));
+          return true;
+        }];
+      });
+      if (offset+size<total) items.push(['Older records','Next page',async()=>{offset+=size;}]);
+      if (offset) items.push(['Newer records','Previous page',async()=>{offset-=size;}]);
+      items.push(['Back','Return to the menu.',async()=>true]);
+      const index=await pickItem(ctx,`${heading} · ${records} records · ${drafts} draft${drafts===1?'':'s'}`,items,0);
+      if (index<0 || index===items.length-1) return false;
+      if (await items[index][2]()) return true;
+    }
+  }
+
+  async function reviewSaved(ctx:any) {
+    if (!deps.deployed(ctx)||!deps.switchedOn(ctx)) return true;
+    const preview=hasHistory(ctx) ? readProject(ctx.cwd,learningPreview) : undefined;
+    if (!preview?.packets) {ctx.ui.notify('No saved messages waiting for review.','info');return true;}
+    const {pendingSources,packets}=preview;
+    const index=await select(ctx,`Review ${pendingSources} saved messages · up to ${packets} model turn${packets===1?'':'s'}?`,[
+      {label:'Start review',description:'Uses the current model outside the automatic budget. Esc interrupts. New messages wait.'},
+      {label:'Skip',description:'Leave the queue untouched.'},
+    ]);
+    if (index!==0) return false;
+    await run('learn',`all ${packets}`,ctx);
+    return true;
+  }
+
+  async function learningScreen(ctx:any) {
+    const cfg=readSettings(ctx.cwd);
+    const pending=hasHistory(ctx) ? readProject(ctx.cwd,s=>learningStatus(s).pendingSources) : 0;
+    const budget=cfg.autoLearnTokenBudget ? deps.adaptiveBudget(ctx).status(cfg.autoLearnTokenBudget) : undefined;
+    const state=budget ? ` · ${budget.used}/${budget.limit} tokens`+(budget.paused?' · '+budget.paused:'') : '';
+    const enabled=cfg.autoLearnEvery>0;
+    const index=await select(ctx,`Auto learning · ${pending} messages waiting${state}`,[
+      enabled ? {label:'Turn off auto learning',description:'Keep saved messages. No further automatic reviews.'}
+        : {label:'Enable auto learning (recommended)',description:reviewCost},
+      {label:'Review saved messages',description:'See the cost in model turns before starting. Does not change auto learning.'},
+      {label:'Back',description:'Keep current settings.'},
+    ]);
+    if (index===1) return reviewSaved(ctx);
+    if (index!==0) return false;
+    const mode=enabled?'off':`adaptive ${recommended.autoLearnEvery} ${recommended.autoLearnTokenBudget}`;
+    await run('auto','learn '+mode,ctx,text=>ctx.ui.notify(text,'info'));
+    return false;
+  }
+
+  async function select(ctx:any,title:string,options:{label:string;description:string}[],cursor=0) {
+    const guard=sessionGuard(ctx);
+    const pick=await ctx.ui.select(title,options,{initialIndex:cursor});
+    guard();
+    return options.findIndex(item=>item.label===pick);
+  }
   type MenuItem = [string, string, () => Promise<boolean | void>];
   async function pickItem(ctx: any, title: string, items: MenuItem[], cursor: number): Promise<number> {
-    const pick = await ctx.ui.select(title, items.map(([label, description]) => ({ label, description })), { initialIndex: cursor });
-    return items.findIndex(([label]) => label === pick);
+    return select(ctx,title,items.map(([label,description])=>({label,description})),cursor);
   }
   // Каждая часть автоматики — переключатель с ценой в описании; «всё» — одним пунктом.
   function automationScreen(ctx: any) {
@@ -663,11 +879,12 @@ export function registerSettingsCommand(pi: any, deps: CommandDeps) {
       return [
         ...AUTO.map(a => [`${a.label}: ${autoOn(cfg, a.key) ? 'ON' : 'OFF'}`, a.cost,
           async () => { await run('auto', `${a.name} ${autoOn(cfg, a.key) ? 'off' : 'on'}`, ctx, note); }] as MenuItem),
-        [learnLabel(cfg), LEARN_COST, async () => {
-          if(cfg.autoLearnEvery) {await run('auto','learn off',ctx,note);return;}
-          const value=await ctx.ui.input(`N, smart N or adaptive N TOKENS (${AUTO_LEARN.min}–${AUTO_LEARN.max}, Enter = ${AUTO_LEARN.default})`,String(AUTO_LEARN.default));
-          if(value!==undefined) {
-            const input=value.trim();
+        ['Custom learning interval',learnLabel(cfg)+'. '+LEARN_COST, async () => {
+          const guard=sessionGuard(ctx);
+          const value=await ctx.ui.input(`N, smart N or adaptive N TOKENS (${AUTO_LEARN.min}–${AUTO_LEARN.max}). Leave blank to keep current settings.`);
+          const input=value?.trim();
+          if(input) {
+            guard();
             await run('auto',/^(?:smart|adaptive)(?:\s|$)/.test(input) ? `learn ${input}` : `learn on ${input}`,ctx,note);
           }
         }],
@@ -682,7 +899,7 @@ export function registerSettingsCommand(pi: any, deps: CommandDeps) {
   async function subScreen(ctx: any, title: string, build: () => Promise<MenuItem[]>): Promise<boolean> {
     let cursor = 0;
     for (;;) {
-      const items = [...await build(), ['Back', 'Return to the main screen.', async () => false] as MenuItem];
+      const items = [...await build(), ['Back', 'Return to the previous screen.', async () => false] as MenuItem];
       const index = await pickItem(ctx, title, items, cursor);
       if (index < 0 || items[index][0] === 'Back') return false;
       cursor = index;

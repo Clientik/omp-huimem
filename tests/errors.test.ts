@@ -18,7 +18,7 @@ test.each([
 test('disabled memory, pause and unknown failures have explicit recovery paths',()=>{
   const disabled=memoryToolError('PROJECT_MEMORY_NOT_ENABLED: memory is off','status');
   expect(disabled.details.code).toBe('PROJECT_MEMORY_NOT_ENABLED');
-  expect(disabled.details.fix).toContain('/huimem init');
+  expect(disabled.details.fix).toContain('/huimem');
   expect(memoryToolError('COMMITS_PAUSED: paused','commit').details.fix).toContain('user');
   expect(memoryToolError(new Error('Unexpected failure'),'commit').details.code).toBe('MEMORY_ERROR');
 });

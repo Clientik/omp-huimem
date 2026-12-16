@@ -2,6 +2,7 @@ import { appendFileSync, existsSync, lstatSync, mkdirSync, readFileSync, writeFi
 import { homedir } from 'node:os';
 import { dirname, parse, resolve } from 'node:path';
 import { safePath } from './core';
+import { DOCUMENTS_MAX, SETTINGS_PATH, readSettings, writeSettings, type Settings } from './settings';
 // Файлы starter встраиваются в bundle текстом: /huimem init работает при установке плагина
 // из GitHub и при прямой загрузке dist/index.js, без поиска каталога starter на диске.
 // scripts/check-package.ts сверяет этот список с содержимым starter/.
@@ -33,7 +34,7 @@ export const STARTER: [string, string][] = ([
 // ompMemory — нативная память OMP в .omp/config.yml проекта: set — выключена этим init, already — уже
 // была выключена, manual — форму файла не поправить одной строкой, init его не трогал.
 export type NativeMemory = { state: 'set' | 'already' | 'manual'; previous: string | null };
-export type InitResult = { root: string; created: string[]; skipped: string[]; differs: string[]; gitignoreAdded: string[]; ompMemory: NativeMemory };
+export type InitResult = { root: string; created: string[]; skipped: string[]; differs: string[]; gitignoreAdded: string[]; ompMemory: NativeMemory; registeredDesign: boolean };
 
 // Пользователь 2026-10-26: включая память проекта, выключить нативную память OMP. Иначе работают две
 // памяти сразу: mnemopi вставляет свой recall и пишет ходы, local — сводки до 5000 токенов и фоновые
@@ -76,10 +77,9 @@ function nativeMemoryOff(base: string): NativeMemory {
   return { state: 'set', previous };
 }
 
-// Создаёт только отсутствующие файлы и никогда не перезаписывает существующие: в готовом проекте
-// свои AGENTS.md и .omp/config.yml остаются как есть. Единственная правка существующего файла —
-// строка memory.backend в .omp/config.yml (см. nativeMemoryOff).
-export function initProject(root: string): InitResult {
+// Existing starter documents belong to the project. Only update the native memory
+// key, missing ignore entries and the explicit project settings below.
+export function initProject(root: string, learning?: Pick<Settings,'autoLearnEvery'|'autoLearnSmart'|'autoLearnTokenBudget'>): InitResult {
   const base = resolve(root);
   if (base === resolve(homedir()) || base === parse(base).root)
     throw new Error(`INIT_REFUSED: ${base} is a home or drive root, not a project. Start omp in the project folder.`);
@@ -113,8 +113,22 @@ export function initProject(root: string): InitResult {
   const have = new Set(current.split(/\r?\n/).map(l => l.trim()));
   const missing = lf(gitignore).split(/\r?\n/).map(l => l.trim()).filter(l => l && !have.has(l));
   if (missing.length) appendFileSync(ignore, (current && !current.endsWith('\n') ? '\n' : '') + missing.join('\n') + '\n');
+  // Save the user's choice before creating the enable marker. CLI init alone never
+  // changes learning. Only register a DESIGN.md that this invocation created.
+  const design='.memory/DESIGN.md';
+  let registeredDesign=false;
+  if (learning || created.includes(design)) {
+    const file=lstatSync(resolve(base,SETTINGS_PATH),{throwIfNoEntry:false});
+    if (file && !file.isFile()) throw new Error(`INIT_REFUSED: ${SETTINGS_PATH} must be a regular file.`);
+    const {documents}=readSettings(base);
+    registeredDesign=created.includes(design) && !documents.includes(design) && documents.length<DOCUMENTS_MAX;
+    if (registeredDesign || learning) writeSettings(base,{
+      ...(learning && {enabled:true,...learning}),
+      ...(registeredDesign && {documents:[...documents,design]}),
+    });
+  }
   const ompMemory = nativeMemoryOff(base);
   // Маркер включения — последним: при сбое любого шага выше память не включается.
   place(markerPath, markerText);
-  return { root: base, created, skipped, differs, gitignoreAdded: missing, ompMemory };
+  return { root: base, created, skipped, differs, gitignoreAdded: missing, ompMemory, registeredDesign };
 }

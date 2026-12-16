@@ -434,6 +434,23 @@ describe('one source-to-knowledge learning lifecycle',()=>{
     }finally{await f.clean();await running;}
   });
 
+  test('review finds a curator proposal beyond the search prefix without boosting it in ordinary context',async()=>{
+    const f=fixture();let running:Promise<void>|undefined;
+    try {
+      const quote='Keep backups offline.',preamble='First let us discuss the migration checklist. ';
+      const episode=f.store.capture('past','user',preamble.repeat(4)+quote);
+      f.store.commit('side',[{id:'cold-storage',kind:'fact',status:'proposed',text:quote,expectedVersion:0,source:{episode,quote}}],'curator',{checkpoint:false});
+      expect(f.store.recallDetailed(preamble,4000,[],undefined,{automatic:true}).text).not.toContain('cold-storage');
+      running=f.commands.huimem.handler('learn',f.ctx);
+      const guide={...await f.turn.promise,role:'custom'};
+      await f.handlers.agent_start({},f.ctx);
+      const block=(await f.handlers.context({messages:[guide]},f.ctx)).messages.find((m:any)=>m.customType==='project-memory-context').content;
+      expect(block).toContain('"id":"cold-storage"');
+      expect(block).toContain('"status":"proposed"');
+      await f.handlers.agent_end({},f.ctx);await running;
+    } finally {await f.clean();await running;}
+  });
+
   test('review shows relevant records up front and shortens overlaps without masking new versions, staleness or compaction',async()=>{
     const f=fixture();let running:Promise<void>|undefined;
     try {
@@ -559,6 +576,112 @@ describe('one source-to-knowledge learning lifecycle',()=>{
     } finally {await f.clean();await running;}
   });
 
+  test('review leaves one-off assistant reports in the transcript, keeps checked procedures and never cites skipped IDs',async()=>{
+    const f=fixture();let running:Promise<void>|undefined;
+    try {
+      const report='Intermediate export is in work/cache.',rule='Keep exports portable.';
+      const note=f.store.capture('past','assistant',report),user=f.store.capture('past','user',rule);
+      writeFileSync(join(f.root,'export.ts'),'export const encoding = "utf8";');
+      running=f.commands.huimem.handler('learn all',f.ctx);await f.turn.promise;await f.handlers.agent_start({},f.ctx);
+      const draft={kind:'navigation',id:'temp',expectedVersion:0,status:'proposed',text:report,source:{origin:'episode',episode:note,quote:report}};
+      const ruleDraft={...draft,id:'portable',kind:'decision',rationale:rule,text:rule,source:{origin:'episode',episode:user,quote:rule}};
+      expect((await f.call({op:'commit',changes:[{...draft,source:{...draft.source,quote:'Fabricated'}}]})).details.code).toBe('SOURCE');
+      expect((await f.call({op:'commit',changes:[ruleDraft,{...draft,id:'pinned',kind:'procedure',dependsOn:[{path:'export.ts',hash:'old'}]}]})).details.code).toBe('DEPENDENCY_HASH');
+      expect((await f.call({op:'commit',changes:[{...ruleDraft,links:['temp']},draft]})).details.code).toBe('MISSING_LINK');
+      expect((await f.call({op:'commit',changes:[draft,{...ruleDraft,dependsOn:[{id:'temp'}]}]})).details.code).toBe('MISSING_DEPENDENCY');
+      expect(f.store.current('portable')).toBeNull();
+      const clean=await f.ok({op:'commit',changes:[draft,{...draft,id:'temp-plan',kind:'procedure'}]});
+      expect(clean).toMatchObject({saved:0,skippedProposals:['temp','temp-plan'],versions:[]});
+      expect(f.store.current('temp')).toBeNull();
+      expect(f.store.episode(note).text).toBe(report);
+      expect((await f.call({op:'learn',action:'complete',outcome:'recorded',records:[{id:'temp',version:1}],summary:'Not saved.'})).details.code).toBe('LEARN_RECORD');
+      const mixed=await f.ok({op:'commit',changes:[
+        {...draft,id:'step',kind:'procedure',dependsOn:[{path:'export.ts'}]},
+        ruleDraft,
+        {...draft,id:'guess',kind:'fact'},
+      ]});
+      expect(mixed.versions).toEqual([{id:'step',version:1},{id:'portable',version:1}]);
+      expect(f.store.current('step')).toMatchObject({status:'proposed',dependsOn:[{path:'export.ts',hash:expect.any(String)}]});
+      expect((await f.call({op:'commit',changes:[{...ruleDraft,expectedVersion:1,status:'retired'}]})).isError).toBe(true);
+      expect(f.store.current('portable')?.status).toBe('proposed');
+      const ack=await f.ok({op:'learn',action:'complete',outcome:'recorded',records:mixed.versions,summary:'Kept only the backed notes.'});
+      expect(ack.receipt).toMatchObject({writes:{created:2,updated:0},skippedProposals:3});
+      expect(f.store.latestCheckpoint()).toBeNull();
+      await f.handlers.agent_end({messages:[{role:'assistant',stopReason:'stop'}]},f.ctx);await running;
+      await f.commands.huimem.handler('learn report',f.ctx);
+      expect(JSON.parse(f.messages.at(-1).content)).toMatchObject({skippedProposals:3,pendingSources:0});
+    } finally {await f.clean();await running;}
+  });
+
+  test('a review cannot reopen a retired suggestion with the same old source',async()=>{
+    const f=fixture();let running:Promise<void>|undefined;
+    try {
+      const quote='Could we keep the export in text?',episode=f.store.capture('old','user',quote);
+      const original={id:'output',kind:'fact',status:'proposed',expectedVersion:0,text:'Text export is an option.',source:{episode,quote}};
+      f.store.commit('work',[original],'Possible format.');
+      f.store.commit('archive',[{...original,status:'retired',expectedVersion:1}],'Dropped after review.');
+      running=f.commands.huimem.handler('learn',f.ctx);await f.turn.promise;await f.handlers.agent_start({},f.ctx);
+      const replay=await f.call({op:'commit',changes:[{...original,expectedVersion:2,source:{origin:'episode',episode,quote}}]});
+      expect(replay.isError).toBe(true);
+      expect(f.store.current('output')).toMatchObject({status:'retired',version:2});
+      await f.handlers.agent_end({},f.ctx);await running;
+    } finally {await f.clean();await running;}
+  });
+
+  test('two sessions cannot start the same review, ordinary work continues and cancellation releases the prefix',async()=>{
+    const first=fixture(),other=fixture();
+    let run:Promise<void>|undefined,second:Promise<void>|undefined;
+    try {
+      const id=first.store.capture('old','user','Check the export format.');
+      other.ctx.cwd=first.root;
+      run=first.commands.huimem.handler('learn all',first.ctx);
+      await first.turn.promise;await first.handlers.agent_start({},first.ctx);
+      second=other.commands.huimem.handler('learn',other.ctx);
+      const result=await Promise.race([second,other.turn.promise]);
+      expect(result).toBeUndefined();
+      expect(other.messages.at(-1).content).toContain('LEARN_BUSY');
+      expect(await other.ok({op:'learn',action:'status'})).toMatchObject({pendingSources:1,reviewInProgress:true});
+      expect((await other.call({op:'learn',action:'next'})).details.code).toBe('LEARN_BUSY');
+      expect((await other.call({op:'learn',action:'complete',id:learningNext(first.store).id,
+        outcome:'nothing-durable',summary:'Another session.',records:[]})).details.code).toBe('LEARN_BUSY');
+      await other.handlers.before_agent_start({prompt:'Continue editing the project.'},other.ctx);
+      await other.handlers.context({messages:[]},other.ctx);
+      expect((await first.ok({op:'learn',action:'status'})).pendingSources).toBe(2);
+      await first.handlers.session_switch({},first.ctx);await run;
+      second=other.commands.huimem.handler('learn',other.ctx);
+      const offer=await Promise.race([second,other.turn.promise]);
+      expect(offer && offer.content).toContain(id);
+      await other.handlers.agent_start({},other.ctx);
+      await other.handlers.agent_end({},other.ctx);await second;
+    } finally {await other.clean();await first.clean();await Promise.all([run,second]);}
+  });
+
+  test('an automatic trigger leaves another session’s packet alone and can run on the next request',async()=>{
+    const first=fixture(),other=fixture();
+    let running:Promise<void>|undefined;
+    try {
+      const id=first.store.capture('old','user','Keep the export format stable.');
+      Object.assign(other.ctx,{cwd:first.root,mode:'tui',hasUI:true,isIdle:()=>true,ui:{notify(){}}});
+      const work=async(prompt:string)=>{
+        await other.handlers.before_agent_start({prompt},other.ctx);
+        await other.handlers.context({messages:[]},other.ctx);
+        await other.handlers.agent_end({messages:[{role:'assistant',stopReason:'stop'}]},other.ctx);
+      };
+      await other.commands.huimem.handler('auto learn on 1',other.ctx);
+      running=first.commands.huimem.handler('learn',first.ctx);
+      await first.turn.promise;await first.handlers.agent_start({},first.ctx);
+      await work('Inspect the export format.');
+      expect(other.messages.some(m=>m.customType==='huimem-learn')).toBe(false);
+      await first.handlers.agent_end({},first.ctx);await running;
+      await work('Inspect the importer.');
+      expect(other.messages.filter(m=>m.customType==='huimem-learn').map(m=>m.content)).toEqual([expect.stringContaining(id)]);
+      await other.handlers.agent_start({},other.ctx);
+      await other.handlers.agent_end({},other.ctx);
+      expect((await first.ok({op:'learn',action:'status'})).reviewInProgress).toBe(false);
+      expect((await first.ok({op:'learn',action:'next'})).sources[0].id).toBe(id);
+    } finally {await other.clean();await first.clean();await running;}
+  });
+
   test('a concurrent prefix change stops all with a conflict report, without taking credit for another reviewer',async()=>{
     const f=fixture();let running:Promise<void>|undefined;
     try {
@@ -642,6 +765,27 @@ describe('one source-to-knowledge learning lifecycle',()=>{
       }
       await f.handlers.agent_end({messages:[]},f.ctx);
       expect((await f.ok({op:'learn'})).pendingSources).toBe(clean?0:1);
+    } finally {await f.clean();await running;}
+  });
+
+  test.each([true,false])('the last allowed review drains the queue without a false limit warning (footer: %s)',async(tui)=>{
+    const f=fixture();let running:Promise<void>|undefined;
+    try {
+      let footer='';
+      if(tui){
+        f.ctx.hasUI=true;f.ctx.mode='tui';
+        f.ctx.ui={notify(){},setStatus:(_:string,text:string)=>{footer=text;}};
+      }
+      f.store.capture('past','user','Thanks!');
+      running=f.commands.huimem.handler('learn all 1',f.ctx);await f.turn.promise;
+      await f.handlers.agent_start({},f.ctx);
+      await f.ok({op:'learn',action:'complete',outcome:'nothing-durable',summary:'Acknowledgement.',records:[]});
+      await f.handlers.agent_end({messages:[{role:'assistant',stopReason:'stop'}]},f.ctx);await running;
+      if(tui){
+        expect(footer).toContain('1/1 msg');
+        expect(footer).toContain('0 left');
+        expect(f.messages.some(m=>m.content.includes('huimem learn all:'))).toBe(false);
+      } else expect(f.messages.at(-1).content).toContain('Initial queue complete.');
     } finally {await f.clean();await running;}
   });
 

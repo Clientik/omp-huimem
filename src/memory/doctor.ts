@@ -47,7 +47,7 @@ export function diagnoseMemory(root:string):DoctorReport {
     try {return JSON.parse(raw);} catch(error) {throw new Error(`${code}: ${path} is not valid JSON (${error instanceof Error ? error.message : String(error)})`);}
   };
   if(!existsSync(resolve(root,'.memory/MEMORY.md'))) {
-    add('info','PROJECT_MEMORY_NOT_ENABLED','.memory/MEMORY.md','Project memory is not enabled.','Run /huimem init in the intended project root.');
+    add('info','PROJECT_MEMORY_NOT_ENABLED','.memory/MEMORY.md','Project memory is not enabled.','Open /huimem in the intended project root to enable memory.');
     return report;
   }
   let records:ReturnType<MemoryStore['inspectRecords']>|undefined;
@@ -126,7 +126,7 @@ export function diagnoseMemory(root:string):DoctorReport {
   },'.memory/settings.json');
   if(settings && !settings.enabled)
     add('info','PROJECT_MEMORY_OFF','.memory/settings.json','Memory is switched off in this project; nothing is injected, recorded or saved.',
-      'Run /huimem on to switch it back. Saved records and files are untouched while it is off.');
+      'Open /huimem and select Resume memory. Saved records and files are untouched while it is off.');
   // Добавленный документ, которого нет на диске, меняет хеш набора и делает записи STALE
   // без видимой причины: пусть это будет названо.
   if(settings) for(const path of settings.documents) {
