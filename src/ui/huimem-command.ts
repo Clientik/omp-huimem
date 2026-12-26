@@ -2,6 +2,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import type {UiLanguage} from './language';
 import { pluralRu, recordLabels } from './command-text';
+import { originalScreen } from './session-screen';
 import { AUTOMATION, AUTO_LEARN, LIMITS, REQUIRED_MAX, DOCUMENTS_MAX, documentPath, effectiveInterval, readSettings, writeSettings, SETTINGS_PATH, type Automation, type Settings } from '../memory/settings';
 import type { AdaptiveBudget } from '../memory/adaptive';
 import { apply, audit } from '../memory/adr-audit';
@@ -62,6 +63,7 @@ export type CommandDeps = {
   // Язык интерфейса: text(en,ru), ensure/choose — модальный выбор, load — настройка из профиля,
   // pause — локализованная причина остановки бюджета.
   language: UiLanguage;
+  agentDir:()=>Promise<string>;
   transfer: (ctx: any) => Promise<void>;
 };
 
@@ -954,9 +956,12 @@ export function registerSettingsCommand(pi: any, deps: CommandDeps) {
         return [label,`${kind} · ${hint}`,async()=>{
           if (archive) await run('proposals',`archive ${r.id}@${r.version}`,ctx);
           else if (action==='quality') await run('quality','review '+r.id,ctx);
-          else send([`${kind} · ${status} · ${r.id}@${r.version}`, r.text,
-            ...(r.staleReasons??[]).map(reason=>'STALE: '+reason),
-            `${t('Source: ','Источник: ')}${r.source.path??t('conversation','диалог')}\n${r.source.quote}`].join('\n'));
+          else {
+            send([`${kind} · ${status} · ${r.id}@${r.version}`, r.text,
+              ...(r.staleReasons??[]).map(reason=>'STALE: '+reason),
+              `${t('Source: ','Источник: ')}${r.source.path??t('conversation','диалог')}\n${r.source.quote}`].join('\n'));
+            if(r.source.episode) await originalScreen(ctx,deps,r.source.episode);
+          }
           return true;
         }];
       });

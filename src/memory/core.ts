@@ -8,6 +8,7 @@ import { PLUGIN_VERSION } from './version';
 import { HistoryIndex, type HistoryIndexStatus } from './history-index';
 import { reviewDecisions, verdict } from './decisions';
 import type { ReviewReads } from './review-reads';
+import { LINK_PREFIX, type NativeLink, type PendingLink } from './native-links';
 
 export type Source = { episode?: string; path?: string; hash?: string; quote: string; answers?: string };
 export type RetrievalCandidate = { id:string; version:number; stale:boolean; score:number; pinned:boolean; selectionBasis:string[]; reason:string; supersededVersions:number; scope?:'personal'|'session' };
@@ -137,7 +138,7 @@ export function safePath(root: string, path: string): string {
 function sourceText(root: string, path: string) {
   const full = safePath(root, path);
   const rel=relative(realpathSync(root),full).replaceAll('\\','/').toLowerCase();
-  if(rel==='.memory/records.md' || rel==='.memory/transfer.huimem' || rel.startsWith('.memory/wiki/') || rel.startsWith('.memory/runtime/')
+  if(rel==='.memory/records.md' || rel==='.memory/transfer.huimem' || rel.startsWith('.memory/omp-sessions/') || rel.startsWith('.memory/wiki/') || rel.startsWith('.memory/runtime/')
     || (rel.startsWith('.memory/archive/records-') && rel.endsWith('.md')))
     throw new Error('SOURCE_DERIVED: generated memory and runtime are not independent evidence; use the original episode or file');
   if (statSync(full).size > 1024 * 1024) throw new Error('SOURCE: file exceeds 1 MiB');
@@ -510,19 +511,38 @@ export class MemoryStore {
   // это неоднозначность: какой из трёх ID «то самое сообщение». Повтор того же текста той же роли
   // в пределах окна — один эпизод; «Продолжай» в разные дни остаётся разными эпизодами.
   static readonly DEDUP_WINDOW_MS = 5 * 60 * 1000;
-  capture(session: string, role: string, text: string, options: {deduplicate?:boolean} = {}) {
+  capture(session: string, role: string, text: string, options: {deduplicate?:boolean;native?:NativeLink|PendingLink} = {}) {
     if (!['user', 'assistant'].includes(role)) throw new Error('SOURCE_ROLE');
     const now = new Date();
     const scrubbed = scrub(text);
     const since = new Date(now.getTime() - MemoryStore.DEDUP_WINDOW_MS).toISOString();
+    const link=options.native && 'entry' in options.native ? options.native : undefined;
     if(options.deduplicate!==false) {
-      const same=this.db.query<{id:string},[string,string,string]>('SELECT id FROM episodes WHERE role=? AND time>=? AND text=? ORDER BY time DESC LIMIT 1')
-        .get(role,since,scrubbed);
-      if(same) return same.id;
+      // Replayed turns keep their original address. An equal caption with
+      // different (or unverifiable) attachments is a different source.
+      const files=options.native?.files??[];
+      if(!files.includes('')) {
+        const same=this.db.query<{id:string},[string,string,string,string,string]>(
+          `SELECT e.id FROM episodes e LEFT JOIN meta m ON m.key=?||e.id
+           WHERE e.role=? AND e.time>=? AND e.text=? AND COALESCE(json_extract(m.value,'$.files'),'[]')=?
+           ORDER BY e.time DESC,e.rowid DESC LIMIT 1`).get(LINK_PREFIX,role,since,scrubbed,files.length?JSON.stringify(files):'[]');
+        if(same) return same.id;
+      }
     }
     const id = randomUUID();
-    this.mutate('episodes',()=>this.db.query('INSERT INTO episodes VALUES (?,?,?,?,?)').run(id, session, role, scrubbed, now.toISOString()));
+    const insert=()=>this.db.query('INSERT INTO episodes VALUES (?,?,?,?,?)').run(id,session,role,scrubbed,now.toISOString());
+    this.mutate('episodes',()=>link?this.db.transaction(()=>{
+      insert();
+      this.db.query('INSERT INTO meta VALUES (?,?)').run(LINK_PREFIX+id,JSON.stringify(link));
+    }).immediate():insert());
     return id;
+  }
+  linkCaptured(id:string,run:string,link:NativeLink) {
+    // A replay can resolve to an earlier episode. Never claim it for this
+    // request or redirect an already verified link.
+    this.mutate('metadata',()=>this.db.query(`INSERT INTO meta(key,value)
+      SELECT ?,? FROM episodes WHERE id=? AND session=? ON CONFLICT(key) DO NOTHING`)
+      .run(LINK_PREFIX+id,JSON.stringify(link),id,run));
   }
   episode(id: string) { return this.db.query('SELECT * FROM episodes WHERE id=?').get(id) as any; }
   // Ответ ассистента этого же запроса с этой цитатой: основание proposed-процедуры — собственные

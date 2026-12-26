@@ -24,7 +24,7 @@ Setup adds missing starter files, excludes local history from Git and turns off 
 
 ## Work as usual
 
-Relevant records return automatically. The footer shows review progress and flags issues. Open **`/huimem`** to see what was saved or follow a recommendation. Under **More**, change the language or [transfer history](docs/GUIDE.md#transfer) through a trusted private repository.
+Relevant records return automatically. The footer shows review progress and flags issues. Open **`/huimem`** to inspect a source or follow a recommendation. Under **More**, change the language, check attachments or [transfer history](docs/GUIDE.md#transfer) through a trusted private repository. Sharing a past image with the model requires your approval.
 
 History stays in `.memory/runtime/`. Review project files before sharing them. With a cloud model, context and messages selected for review reach that provider. Personal memory is a separate opt-in. A matching quote shows where a claim came from, not that it is true.
 

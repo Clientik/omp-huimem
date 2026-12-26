@@ -6,9 +6,10 @@ import { readSettings } from '../memory/settings';
 import { protectRuntime } from '../memory/starter';
 import { exportTransfer, importTransfer, inspectTransfer, TRANSFER_PATH } from '../memory/transfer';
 import type { UiLanguage } from './language';
+import { sessionScreen } from './session-screen';
 
 // Human-only operation. No model tool, automatic export, staging, or network.
-export async function transferScreen(ctx:any,language:UiLanguage,busy:()=>boolean,closeStores:()=>void) {
+export async function transferScreen(ctx:any,language:UiLanguage,busy:()=>boolean,closeStores:()=>void,agentDir:()=>Promise<string>) {
   const t=language.text,root=ctx.cwd,id=ctx.sessionManager?.getSessionId?.(),ui=ctx.ui;
   const ready=()=>{
     if(ctx.cwd!==root || ctx.sessionManager?.getSessionId?.()!==id || busy() || ctx.isIdle?.()===false || ctx.hasPendingMessages?.()
@@ -21,7 +22,7 @@ export async function transferScreen(ctx:any,language:UiLanguage,busy:()=>boolea
   if(!ready()) return;
   try {
     const hook=pushGuard(root),local=hasHistory(root),file=existsSync(resolve(root,TRANSFER_PATH));
-    const guardOn=hook.state==='on',installable=guardOn || hook.state==='off';
+    const guardOn=hook.state==='on',installable=guardOn || hook.state==='off' || hook.state==='legacy';
     if(!local && !file && !installable) {
       ui.notify(t(`No local history yet. Save a message before exporting, or bring ${TRANSFER_PATH} from the other device to import it.`,
         `Локальной истории пока нет. Для экспорта нужно первое сохранённое сообщение. Для импорта перенесите ${TRANSFER_PATH} с другого устройства.`),'info');
@@ -29,18 +30,23 @@ export async function transferScreen(ctx:any,language:UiLanguage,busy:()=>boolea
     }
     const prepare=t('Prepare snapshot for Git','Подготовить снимок для Git');
     const restore=t('Import Git snapshot','Загрузить снимок из Git');
-    const toggle=guardOn?t('Disable push confirmation','Отключить подтверждение push'):t('Ask before each push','Спрашивать перед каждым push');
+    const sessions=t('Check sessions and attachments','Проверить сессии и вложения');
+    const toggle=hook.state==='legacy'?t('Update push confirmation for sessions','Обновить подтверждение push для сессий'):
+      guardOn?t('Disable push confirmation','Отключить подтверждение push'):t('Ask before each push','Спрашивать перед каждым push');
     const warning=hook.tracked ? t(' · Warning: Git tracks the live database!',' · Внимание: рабочая база уже в Git!') : '';
     const pick=await ui.select(t('Transfer memory','Перенос памяти')+warning,[
       ...(local?[{label:prepare,description:t('Include project messages, learning progress and session memory. No commit or push.',
         'Включить сообщения проекта, прогресс обучения и память сессий. Без коммита и отправки.')}]:[]),
       ...(file?[{label:restore,description:t('Check the received copy before importing. Diverging histories are not overwritten.',
         'Проверить полученную копию. При расхождении историй замены не будет.')}]:[]),
+      ...(local?[{label:sessions,description:t('Check this project locally. Optionally transfer a closed OMP session with its files.',
+        'Местная проверка проекта. Можно отдельно перенести закрытую сессию OMP с файлами.')}]:[]),
       ...(installable?[{label:toggle,description:t('Local pre-push hook. Confirm or cancel prepared commits; it cannot change their contents.',
         'Локальный хук pre-push. Подтверждает или отменяет отправку, не меняет готовые коммиты.')}]:[]),
       {label:t('Back','Назад'),description:hook.state==='custom'?t('Your custom Git hooks are left untouched.','Пользовательские хуки Git не изменяются.'):''},
     ],language.menu());
     if(!ready()) return;
+    if(local && pick===sessions) return await sessionScreen(ctx,language,agentDir,ready);
     if(installable && pick===toggle) {
       const message=guardOn?t('Remove only huimem confirmation. Keep Git LFS.', 'Убрать только подтверждение huimem. Git LFS сохранится.'):
         t('Every push from this checkout will require a terminal and a positive answer. Unattended pushes will stop. The Git LFS hook is preserved.',

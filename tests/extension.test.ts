@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { join } from 'node:path';
 import { setImmediate as nextTurn } from 'node:timers/promises';
 import { MemoryStore } from '../src/memory/core';
+import { readLink } from '../src/memory/session-audit';
 import { openReview } from '../src/memory/learning';
 import { LIMITS } from '../src/memory/settings';
 import installSource from '../src/extensions/project-memory';
@@ -13,6 +14,49 @@ describe('source adapter', () => adapterContract(installSource));
 describe('built bundle', () => adapterContract(installBundle));
 
 function adapterContract(install: typeof installSource) {
+
+test('only an interactive main project session may ask to search past attachments; denial shares nothing',async()=>{
+  const f=fixture();try {
+    let prompts=0;
+    const ctx={...f.ctx,mode:'tui',hasUI:true,ui:{confirm:async()=>{prompts++;return false;}}};
+    const search=(c:any,scope='project')=>f.tools.project_memory.execute('search',{op:'attachments',action:'list',scope,query:'old diagram'},null,null,c);
+    for(const c of [{...ctx,mode:'rpc'},{...ctx,hasUI:false},{...ctx,agent:{kind:'sub'}}])
+      expect((await search(c)).details.code).toBe('ATTACHMENT_UNAVAILABLE');
+    for(const scope of ['personal','session']) expect((await search(ctx,scope)).details.code).toBe('ATTACHMENT_UNAVAILABLE');
+    expect(prompts).toBe(0);
+    const refusal=await search(ctx);
+    expect(refusal.details.code).toBe('ATTACHMENT_DENIED');
+    expect(JSON.stringify(refusal)).not.toContain('old diagram');
+    expect(prompts).toBe(1);
+  }finally{f.clean();}
+});
+
+test('a project episode makes its images discoverable without sending the payload or disclosing the session address',async()=>{
+  const f=fixture();try {
+    const s=new MemoryStore(f.dir),session='867ab453-370d-7592-bdcc-ac7ffbea1074',hash='2b'.repeat(32);
+    const id=s.capture('project','user','This is the polaris drawing.',{native:{session,entry:'c1234567',files:[hash]}});
+    s.close();
+    const lookup=(params:any)=>f.tools.project_memory.execute('lookup',{op:'episodes',...params},null,null,{...f.ctx,mode:'tui',hasUI:true});
+    const page=await lookup({id}),results=await lookup({query:'polaris'});
+    expect(page.details.attachments).toEqual({count:1,loaded:false});
+    expect(results.details.hits[0].attachments).toEqual(page.details.attachments);
+    expect(JSON.stringify([page,results])).not.toContain(hash);
+    expect(JSON.stringify([page,results])).not.toContain(session);
+  }finally{f.clean();}
+});
+
+test('a session archive is neither a model-editable file nor a new source of evidence',async()=>{
+  const f=fixture();try {
+    const path='.memory/omp-sessions/example.tar';
+    mkdirSync(join(f.dir,'.memory/omp-sessions'));
+    writeFileSync(join(f.dir,path),'Old user quote');
+    await f.handlers.before_agent_start({prompt:'Check my archives'},f.ctx);
+    const result=await f.handlers.tool_call({toolName:'write',input:{path}},f.ctx);
+    expect(result.block).toBe(true);
+    const proof=await f.tools.project_memory.execute('proof',{op:'evidence',path,quote:'Old user quote'},null,null,f.ctx);
+    expect(proof.details.code).toBe('SOURCE_DERIVED');
+  }finally{f.clean();}
+});
 
 // ЗАМЕРЕНО 2026-10-21 на живом D:\COS: три решения пользователь принял кнопками в ask, эпизода
 // с его словами не возникло, и три принятых решения остались proposed с цитатой из сообщения
@@ -1960,6 +2004,70 @@ test('personal opt-in works without a project and copies only selected original 
   } finally {f.clean();}
 });
 
+test('distinct attachments do not collapse into the first source, while a retried message still deduplicates',async()=>{
+  const f=fixture(),session='11111111-aaaa-7111-b111-c11111111111';
+  const caption='Prefer this shape.',one='1'.repeat(64),two='2'.repeat(64);
+  try {
+    let leaf:any;
+    f.ctx.sessionManager={getSessionId:()=>session,getSessionFile:()=>join(f.dir,session+'.jsonl'),getLeafEntry:()=>leaf};
+    async function save(entry:string,hash:string) {
+      const message={role:'user',timestamp:Date.now(),content:[{type:'text',text:caption},{type:'image',data:'blob:sha256:'+hash}]};
+      await f.handlers.before_agent_start({prompt:caption},f.ctx);
+      leaf={type:'message',id:entry,message};
+      await f.handlers.context({messages:[message]},f.ctx);
+      const r=await f.tools.project_memory.execute('store',{op:'commit',changes:[{id:entry,kind:'fact',status:'active',
+        expectedVersion:0,text:caption,source:{origin:'user',quote:caption}}]},null,null,f.ctx);
+      expect(r.isError).not.toBe(true);
+    }
+    await save('original',one);await save('retry',one);await save('different',two);
+    const s=new MemoryStore(f.dir,{readOnly:true});
+    try {
+      const first=s.current('original')!.source.episode!,second=s.current('different')!.source.episode!;
+      expect(s.current('retry')!.source.episode).toBe(first);
+      expect(second).not.toBe(first);
+      expect(s.episodes('',{id:second}).text).toBe(caption);
+      expect(JSON.stringify(s.current('different'))).not.toContain(two);
+    } finally {s.close();}
+    const screens=scriptedUi(f,['What was saved',starting('1.'),undefined]);
+    await f.commands.huimem.handler('',f.ctx);
+    expect(screens[2].labels).toContain('Open original message');
+    expect(JSON.stringify(f.notices)).not.toContain(two);
+  }finally{f.clean();}
+});
+
+test('OMP can append the user after context and the assistant behind a tool result',async()=>{
+  const f=fixture(),session='11111111-aaaa-7111-b111-c11111111111';
+  const caption='Use this example.',hash='a'.repeat(64),other='b'.repeat(64);
+  const prompt=(timestamp:number,file:string)=>({role:'user',timestamp,content:[
+    {type:'text',text:caption},{type:'image',data:'blob:sha256:'+file}]});
+  try {
+    let leaf:any={type:'message',id:'previous',message:prompt(1,hash)};
+    const answer={role:'assistant',timestamp:3,content:'Use the blue variant.'};
+    const reply={type:'message',id:'reply',parentId:'user',message:answer};
+    f.ctx.sessionManager={getSessionId:()=>session,getSessionFile:()=>join(f.dir,session+'.jsonl'),
+      getLeafEntry:()=>leaf,getEntry:(id:string)=>id==='reply'?reply:undefined};
+    async function send(entry:string,message:any,persisted=message) {
+      await f.handlers.before_agent_start({prompt:caption},f.ctx);
+      await f.handlers.context({messages:[message]},f.ctx);
+      leaf={type:'message',id:entry,parentId:leaf.id,message:persisted};
+      await f.handlers.message_end({message},f.ctx);
+    }
+    await send('user',prompt(2,hash));
+    await f.handlers.message_end({message:answer},f.ctx);
+    leaf={type:'message',id:'tool',parentId:'reply',message:{role:'toolResult'}};
+    await f.handlers.turn_end({},f.ctx);
+    await send('retry',prompt(4,hash));
+    await send('different',prompt(5,other));
+    await send('mismatch',prompt(6,'c'.repeat(64)),prompt(6,hash));
+    const s=new MemoryStore(f.dir,{readOnly:true});
+    try {
+      const links=s.db.query<{id:string},[]>('SELECT id FROM episodes ORDER BY rowid').all().map(row=>readLink(s,row.id));
+      expect(links).toEqual([{session,entry:'user',files:[hash]},{session,entry:'reply',files:[]},
+        {session,entry:'different',files:[other]},undefined]);
+    } finally {s.close();}
+  }finally{f.clean();}
+});
+
 test('native session memory resumes the same ID but isolates forks, projects and missing identity',async()=>{
   const f=fixture(); try {
     await f.handlers.before_agent_start({prompt:'Session-only preference.'},f.ctx);
@@ -1983,7 +2091,7 @@ test('native session memory resumes the same ID but isolates forks, projects and
 test('scope guards protect generated pages and profile permissions while allowing canonical notes',async()=>{
   const f=fixture(); try {
     await f.handlers.before_agent_start({prompt:'Read only'},f.ctx);
-    for(const path of ['.memory/wiki/page.md','agent-profile/huimem/permissions.json','.memory/runtime/scopes/x/state.sqlite'])
+    for(const path of ['.memory/wiki/page.md','agent-profile/huimem/permissions.json','.memory/runtime/scopes/x/state.sqlite','.memory/omp-sessions/chat.tar'])
       expect((await f.handlers.tool_call({toolName:'write',input:{path}},f.ctx))?.block).toBe(true);
     for(const input of [
       {input:'*** Begin Patch\n[.memory/wiki/page.md#ABCD]\nPUT 1.=1:\n+Overwrite\n*** End Patch'},

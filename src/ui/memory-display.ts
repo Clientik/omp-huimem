@@ -13,7 +13,7 @@ type Operation = { op?: string; action?: string; scope?: string };
 const frames = '⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏';
 const operation = (input: Operation) => [input.op, input.action].filter(Boolean).join(' ');
 const stages:Record<string,string>={
-  read:'чтение', finish:'завершение', status:'состояние', recall:'поиск', episodes:'сообщения', history:'история',
+  read:'чтение', finish:'завершение', status:'состояние', recall:'поиск', episodes:'сообщения', attachments:'вложения', history:'история',
   evidence:'источники', doctor:'проверка', commit:'сохранение', wiki:'Wiki', index:'индекс', learn:'обучение',
   next:'следующий пакет',complete:'подтверждение',publish:'публикация',plan:'план',list:'список',lint:'проверка',
   discover:'связи',rebuild:'перестроение',session:'сессия',personal:'личная',auto:'авто',one:'пакет',all:'очередь',
@@ -188,9 +188,10 @@ export function renderMemoryResult(result: { content: readonly { type: string; t
   if (reviewResult(result.details)) return;
   const label=ru?'Память проекта':'Project memory';
   if (result.isError) {
+    const d=result.details;
+    const code=d && typeof d==='object' && 'code' in d && typeof d.code==='string' ? d.code : 'MEMORY_ERROR';
+    if(code==='ATTACHMENT_MODEL') return `${label} · ${ru?'Текущая модель не принимает изображения':'This model cannot receive images'} · ${code} · Ctrl+O`;
     if(ru) {
-      const d=result.details;
-      const code=d && typeof d==='object' && 'code' in d && typeof d.code==='string' ? d.code : 'MEMORY_ERROR';
       return `${label} · Ошибка: ${code} · Ctrl+O`;
     }
     const first = result.content[0]?.text?.split('\n', 1)[0] ?? 'Failed';

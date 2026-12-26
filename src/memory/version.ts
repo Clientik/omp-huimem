@@ -6,7 +6,7 @@
 // прошлом ходу, и компакция могла перенести их в свою сводку. Без явной сводки изменений
 // модель продолжает работать по старым правилам, не зная, что они другие.
 // Соответствие package.json проверяет scripts/check-package.ts.
-export const PLUGIN_VERSION = '0.15.0';
+export const PLUGIN_VERSION = '0.16.0';
 
 // Одна строка на версию: только то, что меняет ПОВЕДЕНИЕ модели, уже видевшей прежний блок.
 // Не журнал изменений для человека — его место в README. Длина важна: строка попадает в блок.
@@ -40,6 +40,7 @@ export const UPGRADE_NOTES: Record<string, string> = {
   '0.13.0': 'the human sets up memory and optional auto learning from /huimem. Drafts are not pending user tasks. Do not resubmit assistant speculation or progress reports as durable records; never approve or retire drafts on the user’s behalf',
   '0.14.0': 'a checkout without local history may require a human choice in /huimem. Never reconstruct conversations from Markdown. Local diagnostics suggest checks, not permission to repair, merge or start reviews',
   '0.15.0': 'the human chooses the interface language and can explicitly transfer project and session memory from /huimem. Never edit or use transfer.huimem as evidence. Do not stage a live database or resolve diverged history automatically',
+  '0.16.0': 'when the user refers to a previous image, use project_memory op=attachments list then read with human consent. A caption is not an image. Never read or edit session archives yourself',
 };
 
 // Сравнение версий по числовым частям: 0.6.10 новее 0.6.9, строковое сравнение этого не даёт.
