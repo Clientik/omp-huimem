@@ -22,19 +22,21 @@ function recoverWal(path:string) {
       throw new Error('RESTORE_CHECKPOINT: could not recover the complete WAL. Use a fresh offline copy.');
   } finally {db.close();}
 }
-function validate(staging:string) {
+export function validateBackup(staging:string) {
   const store=new MemoryStore(staging,{readOnly:true});
   try {
     if(store.db.query("SELECT 1 FROM sqlite_master WHERE type IN ('trigger','view')").get())
       throw new Error('FOREIGN_SCHEMA: unexpected SQLite triggers or views');
     if(store.db.query("SELECT 1 FROM meta WHERE key='learning.v1.owner'").get())
       throw new Error('RESTORE_REVIEW_ACTIVE: stop learning in the original project and make a new backup.');
-    store.visibleCounts();
+    const {records}=store.visibleCounts();
     store.db.query('SELECT run,summary,time FROM checkpoints LIMIT 0').all();
     const {reviewedBatches}=learningReport(store); // Validates the cursor hash and all receipt bodies and counts.
     const {lastPacket}=learningStatus(store);
     if(lastPacket ? !learningRead(store,lastPacket).found : reviewedBatches!==0)
       throw new Error('LEARN_STATE: the last review receipt is missing.');
+    const episodes=store.db.query<{n:number},[]>('SELECT count(*) n FROM episodes').get()!.n;
+    return {episodes,records};
   } finally {store.close();}
 }
 
@@ -60,7 +62,7 @@ export function restoreProjectBackup(root:string,backupMemoryDir:string):void {
       chmodSync(copy+'-wal',0o600);
       recoverWal(copy);
     }
-    validate(staging);
+    validateBackup(staging);
     const fd=openSync(copy,'r+');
     try {fsyncSync(fd);} finally {closeSync(fd);}
     requireEmpty(target);

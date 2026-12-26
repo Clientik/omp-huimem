@@ -1,6 +1,7 @@
 import type { ExtensionContext } from '@oh-my-pi/pi-coding-agent';
 import type { LearningReceipt } from '../memory/learning';
 import type { MemoryHealth } from './memory-health';
+import type { UiLanguage } from './language';
 
 type Mode = 'auto' | 'all' | 'one';
 type Progress = {
@@ -11,6 +12,13 @@ type Tone = 'accent' | 'success' | 'warning' | 'error' | 'muted';
 type Operation = { op?: string; action?: string; scope?: string };
 const frames = '⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏';
 const operation = (input: Operation) => [input.op, input.action].filter(Boolean).join(' ');
+const stages:Record<string,string>={
+  read:'чтение', finish:'завершение', status:'состояние', recall:'поиск', episodes:'сообщения', history:'история',
+  evidence:'источники', doctor:'проверка', commit:'сохранение', wiki:'Wiki', index:'индекс', learn:'обучение',
+  next:'следующий пакет',complete:'подтверждение',publish:'публикация',plan:'план',list:'список',lint:'проверка',
+  discover:'связи',rebuild:'перестроение',session:'сессия',personal:'личная',auto:'авто',one:'пакет',all:'очередь',
+};
+const stageName=(name:string,ru:boolean)=>ru?name.split(' ').map(k=>stages[k]??k).join(' '):name;
 
 // A single host-owned row. Only the cached glyph changes on a tick: no queries,
 // file reads, model calls or background learning scheduler.
@@ -23,6 +31,7 @@ export class MemoryFooter {
   private readonly issues = new Map<string,Set<string>>();
   private report?: (message:string)=>void;
   checkpointMissing = false;
+  constructor(private readonly language:UiLanguage) {}
 
   get visible() { return !!this.redraw; }
   get reviewing() { return this.visible && !!this.progress && !this.progress.finished; }
@@ -49,7 +58,8 @@ export class MemoryFooter {
     this.issues.clear();
     const report=this.report;
     this.report=undefined;
-    report?.(`huimem: unresolved review commit (${problems.join('; ')}). Ctrl+O for details.`);
+    report?.(this.language.ru ? `huimem: записи не сохранены (${problems.join('; ')}). Подробнее: Ctrl+O.`
+      : `huimem: unresolved review commit (${problems.join('; ')}). Ctrl+O for details.`);
   }
 
   begin(mode: Mode, packet: number, total: number) {
@@ -112,15 +122,16 @@ export class MemoryFooter {
     const tui = ctx.hasUI && ctx.mode === 'tui';
     const color = (tone: Tone, text: string) => tui && ui.theme?.fg ? ui.theme.fg(tone, text) : text;
     const brand = color('accent', 'huimem') + ' ';
-    const idle = `${records} rec · ` + (automatic ? color('success','auto') : color('muted','auto off'));
+    const {ru,text:t}=this.language;
+    const idle = `${records} ${t('rec','зап.')} · ` + (automatic ? color('success',t('auto','авто')) : color('muted',t('auto off','авто выкл.')));
     const lag=report?.lag ?? 0;
     const count=report?.visible.length ?? 0;
-    const attention=count ? ' · '+color('warning',`attention: ${count} · /huimem`) : '';
+    const attention=count ? ' · '+color('warning',`${t('attention','подсказки')}: ${count} · /huimem`) : '';
     const healthy=report?.checked && !report.items.length && !flags && !pause && !this.checkpointMissing
-      ? ' · '+color('success','healthy') : '';
-    const alert = (lag > 0 ? ' · ' + color('warning', `lag +${lag}`) : '')
-      + (pause ? ' · ' + color('warning', `! ${pause}`) : '');
-    const warnings = (tui && this.checkpointMissing ? ' · ' + color('warning', '! no checkpoint') : '')
+      ? ' · '+color('success',t('healthy','в норме')) : '';
+    const alert = (lag > 0 ? ' · ' + color('warning', `${t('lag','очередь')} +${lag}`) : '')
+      + (pause ? ' · ' + color('warning', `! ${this.language.pause(pause)}`) : '');
+    const warnings = (tui && this.checkpointMissing ? ' · ' + color('warning', t('! no checkpoint','! нет сводки')) : '')
       + (flags ? color('error', flags) : '');
     const p = tui ? this.progress : undefined;
     const running = !!p && !p.finished;
@@ -137,11 +148,11 @@ export class MemoryFooter {
       if (!p) body = idle + alert + warnings + (attention || healthy);
       else {
         const state = p.finished ? (p.finished.acknowledged ? color('success', '✓') : color('warning', '!')) + ' ' : '';
-        const coverage = p.total ? `${p.done}/${p.total} msg` + (p.partial ? ' partial' : ` · ${Math.floor(100*p.done/p.total)}%`) : 'empty queue';
-        const step = p.finished ? `${p.finished.left} left` : color('accent', p.stage);
+        const coverage = p.total ? `${p.done}/${p.total} ${t('msg','сообщ.')}` + (p.partial ? t(' partial',' частично') : ` · ${Math.floor(100*p.done/p.total)}%`) : t('empty queue','очередь пуста');
+        const step = p.finished ? (ru?`осталось ${p.finished.left}`:`${p.finished.left} left`) : color('accent',stageName(p.stage,ru));
         const code = this.issues.keys().next().value;
         const issue = code ? ' · ' + color('warning', `! ${code}`) : '';
-        body = `${state}${p.mode} #${p.packet}${issue} · ${coverage} · ` + color(p.saved ? 'success' : 'muted', `${p.saved} saved`)
+        body = `${state}${stageName(p.mode,ru)} #${p.packet}${issue} · ${coverage} · ` + color(p.saved ? 'success' : 'muted', ru?`сохранено ${p.saved}`:`${p.saved} saved`)
           + ` · ${step}${alert}${warnings}${p.finished ? attention : ''}`;
       }
       paint();
@@ -167,18 +178,24 @@ export function reviewResult(details: unknown) {
 }
 
 type DrawOptions = { expanded: boolean; cancelled?: boolean };
-export function renderMemoryCall(input: Operation, options: DrawOptions) {
-  if (options.cancelled) return 'Project memory · cancelled';
-  if (options.expanded) return 'Project memory · ' + JSON.stringify(input, null, 2);
+export function renderMemoryCall(input: Operation, options: DrawOptions,ru=false) {
+  if (options.cancelled) return ru?'Память проекта · отменено':'Project memory · cancelled';
+  if (options.expanded) return (ru?'Память проекта · ':'Project memory · ') + JSON.stringify(input, null, 2);
 }
 export function renderMemoryResult(result: { content: readonly { type: string; text?: string }[]; details?: unknown; isError?: boolean },
-    options: DrawOptions, _theme: unknown, input: Operation = {}) {
+    options: DrawOptions, _theme: unknown, input: Operation = {},ru=false) {
   if (options.expanded) return result.content.map(part => part.text ?? '').join('\n');
   if (reviewResult(result.details)) return;
+  const label=ru?'Память проекта':'Project memory';
   if (result.isError) {
+    if(ru) {
+      const d=result.details;
+      const code=d && typeof d==='object' && 'code' in d && typeof d.code==='string' ? d.code : 'MEMORY_ERROR';
+      return `${label} · Ошибка: ${code} · Ctrl+O`;
+    }
     const first = result.content[0]?.text?.split('\n', 1)[0] ?? 'Failed';
     return `Project memory · ${first.slice(0, 160)} · Ctrl+O`;
   }
-  const scope = input.scope && input.scope !== 'project' ? ` · ${input.scope}` : '';
-  return `Project memory${scope} · ${operation(input)} · Ctrl+O`;
+  const scope = input.scope && input.scope !== 'project' ? ` · ${stageName(input.scope,ru)}` : '';
+  return `${label}${scope} · ${stageName(operation(input),ru)} · Ctrl+O`;
 }

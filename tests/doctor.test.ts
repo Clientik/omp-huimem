@@ -30,6 +30,23 @@ test('doctor does not create memory or initialize an enabled project',()=>fixtur
   expect(existsSync(join(dir,'.memory/runtime'))).toBe(false);
 }));
 
+test('a checkout with an LFS pointer and local WAL needs offline reconciliation, not a blind pull',()=>fixture(dir=>{
+  enable(dir);
+  const runtime=join(dir,'.memory/runtime'),db=join(runtime,'state.sqlite');
+  mkdirSync(runtime);
+  const pointer=`version https://git-lfs.github.com/spec/v1\noid sha256:${'b'.repeat(64)}\nsize 98304\n`;
+  writeFileSync(db,pointer);
+  expect(codes(dir)).toContain('GIT_LFS_POINTER');
+  writeFileSync(db+'-wal','local changes');
+  const report=diagnoseMemory(dir,true),message=formatDoctor(report,true);
+  expect(report.unavailable).toContain('database');
+  expect(message).toContain('журнал');
+  expect(message).not.toContain('git lfs pull');
+  expect(readFileSync(db,'utf8')).toBe(pointer);
+  expect(readFileSync(db+'-wal','utf8')).toBe('local changes');
+  expect(existsSync(db+'-shm')).toBe(false);
+}));
+
 test.each(['pending','conflict'])('doctor reports %s publication without publishing or touching stored state',state=>fixture(dir=>{
   enable(dir);
   const s=new MemoryStore(dir);

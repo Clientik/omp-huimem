@@ -73,6 +73,8 @@ test('generated text cannot become independent evidence and failed commits leave
   s.commit('a',[fact(s)],'first');
   const before=readFileSync(join(dir,'.memory/RECORDS.md'),'utf8');
   expect(()=>s.fileSource('.memory/RECORDS.md','Provider Stripe')).toThrow('SOURCE_DERIVED');
+  writeFileSync(join(dir,'.memory/transfer.huimem'),'Provider Stripe');
+  expect(()=>s.fileSource('.memory/transfer.huimem','Provider Stripe')).toThrow('SOURCE_DERIVED');
   const bad=fact(s,'Provider YooKassa',1); bad.source.quote='Never said this';
   expect(()=>s.commit('bad',[bad],'bad')).toThrow('SOURCE');
   expect(readFileSync(join(dir,'.memory/RECORDS.md'),'utf8')).toBe(before);

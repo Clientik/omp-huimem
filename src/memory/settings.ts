@@ -67,7 +67,7 @@ const FIXED = ['.memory/MEMORY.md', '.memory/PROJECT.md', '.memory/todo.json', '
 export const documentPath = (x: unknown): x is string => typeof x === 'string'
   && /^\.memory\/[A-Za-z0-9][A-Za-z0-9._/-]{0,80}$/.test(x) && !x.includes('..') && !x.endsWith('/')
   && !FIXED.includes(x) && !x.startsWith('.memory/adr/') && !x.startsWith('.memory/runtime/')
-  && !x.toLowerCase().startsWith('.memory/wiki/') && x !== '.memory/RECORDS.md' && x !== '.memory/settings.json';
+  && !x.toLowerCase().startsWith('.memory/wiki/') && !['.memory/records.md','.memory/settings.json','.memory/transfer.huimem'].includes(x.toLowerCase());
 const documentList = (v: unknown): string[] => Array.isArray(v)
   ? [...new Set(v.filter(documentPath))].sort().slice(0, DOCUMENTS_MAX) : [];
 

@@ -8,7 +8,7 @@ import {projectionStatus} from './projection';
 import {readSettings,LIMITS} from './settings';
 import {PLUGIN_VERSION,compareVersions} from './version';
 import {learningNext} from './learning';
-import { historyGap } from './project-entry';
+import { historyGap, LFS_POINTER } from './project-entry';
 
 const settingValue=(value:unknown) => typeof value==='number' && !Number.isFinite(value) ? String(value) : JSON.stringify(value);
 
@@ -18,7 +18,8 @@ export type DoctorReport={issues:DoctorIssue[];checked:string[];partial:string[]
 
 // This is an explicit diagnostic command, never a prompt hook. It opens the existing
 // database read-only: no migrations, health writes, sync, capture or automatic repairs.
-export function diagnoseMemory(root:string):DoctorReport {
+export function diagnoseMemory(root:string,ru=false):DoctorReport {
+  const t=(en:string,translated:string)=>ru?translated:en;
   const report:DoctorReport={issues:[],checked:[],partial:[],unavailable:[]};
   const add=(severity:DoctorIssue['severity'],code:string,target:string,message:string,fix:string)=>
     report.issues.push({severity,code,target,message,fix});
@@ -34,7 +35,7 @@ export function diagnoseMemory(root:string):DoctorReport {
     catch(error) {
       const d=memoryToolError(error).details;
       report.unavailable.push(section);
-      add('error',d.code,target,d.message,d.fix);
+      add('error',d.code,target,t(d.message,'Не удалось завершить проверку: '+d.message),t(d.fix,'Проверьте доступ и формат данных. Не заменяйте оригиналы без резервной копии.'));
       return undefined;
     }
   };
@@ -48,11 +49,22 @@ export function diagnoseMemory(root:string):DoctorReport {
     try {return JSON.parse(raw);} catch(error) {throw new Error(`${code}: ${path} is not valid JSON (${error instanceof Error ? error.message : String(error)})`);}
   };
   if(!existsSync(resolve(root,'.memory/MEMORY.md'))) {
-    add('info','PROJECT_MEMORY_NOT_ENABLED','.memory/MEMORY.md','Project memory is not enabled.','Open /huimem in the intended project root to enable memory.');
+    add('info','PROJECT_MEMORY_NOT_ENABLED','.memory/MEMORY.md',t('Project memory is not enabled.','Память проекта не подключена.'),
+      t('Open /huimem in the intended project root to enable memory.','Откройте /huimem в корне нужного проекта.'));
     return report;
   }
   let records:ReturnType<MemoryStore['inspectRecords']>|undefined;
-  if(existsSync(resolve(root,'.memory/runtime/state.sqlite'))) {
+  const gap=historyGap(root);
+  if(gap==='sidecars') {
+    report.unavailable.push('database');
+    add('error','SQLITE_SIDECARS','.memory/runtime',t('Found SQLite journals without their database.','Найдены журналы SQLite без исходной базы.'),
+      t('Close all writers. Preserve the entire runtime and compare offline copies before downloading or restoring a database.',
+        'Закройте пишущие сессии. Сохраните весь runtime и сравните копии до загрузки или восстановления базы.'));
+  } else if(gap==='lfs') {
+    report.unavailable.push('database');
+    add('error','GIT_LFS_POINTER','.memory/runtime/state.sqlite',t(LFS_POINTER,'Вместо базы найден указатель Git LFS.'),
+      t('Preserve local journals, close OMP and fetch the actual database with git lfs pull.','Сохраните локальные журналы, закройте OMP и загрузите базу через git lfs pull.'));
+  } else if(existsSync(resolve(root,'.memory/runtime/state.sqlite'))) {
     let store:MemoryStore|undefined;
     try {
       store=attempt('database',()=>new MemoryStore(root,{readOnly:true}),'.memory/runtime/state.sqlite');
@@ -64,17 +76,18 @@ export function diagnoseMemory(root:string):DoctorReport {
           const transition=store!.pendingUpgrade();
           if(transition && compareVersions(transition.from,transition.to)>0)
             add('warning','PLUGIN_DOWNGRADE','.memory/runtime/state.sqlite',
-              `The plugin stamp went backwards from ${transition.from} to ${transition.to}. This can indicate mixed OMP builds, not necessarily a running process.`,
-              'Check /huimem in all project windows and restart them with the same plugin version.');
+              t(`The plugin stamp went backwards from ${transition.from} to ${transition.to}. This can indicate mixed OMP builds, not necessarily a running process.`,
+                `Метка версии понизилась с ${transition.from} до ${transition.to}. Возможны разные сборки.`),
+              t('Check /huimem in all project windows and restart them with the same plugin version.','Сверьте версии через /huimem и перезапустите все окна с одной версией.'));
           if(!writer) add('info','PLUGIN_VERSION_UNSTAMPED','.memory/runtime/state.sqlite',
-            `This database carries no plugin version mark; running ${PLUGIN_VERSION}.`,
-            'A version mark appears on the first normal OMP conversation after this upgrade. Nothing to repair.');
+            t(`This database carries no plugin version mark; running ${PLUGIN_VERSION}.`,`База без метки версии. Запущена ${PLUGIN_VERSION}.`),
+            t('A version mark appears on the first normal OMP conversation after this upgrade. Nothing to repair.','Метка появится после обычного сообщения. Исправления не нужны.'));
           else if(compareVersions(writer,PLUGIN_VERSION)<0) add('info','PLUGIN_UPGRADE_PENDING','.memory/runtime/state.sqlite',
-            `This database was last stamped by ${writer}; running ${PLUGIN_VERSION}.`,
-            'Send one message in this project: the mark updates and the model is told once what changed in the memory rules.');
+            t(`This database was last stamped by ${writer}; running ${PLUGIN_VERSION}.`,`Последняя запись в базу: ${writer}. Запущена ${PLUGIN_VERSION}.`),
+            t('Send one message in this project: the mark updates and the model is told once what changed in the memory rules.','Отправьте сообщение в проекте. Метка обновится, модель один раз получит изменения правил.'));
           else if(compareVersions(writer,PLUGIN_VERSION)>0) add('info','PLUGIN_OLDER_THAN_DATABASE','.memory/runtime/state.sqlite',
-            `This database was last stamped by ${writer}, which is newer than the running ${PLUGIN_VERSION}.`,
-            'Data stays compatible while the schema matches; upgrade the plugin to get the behaviour that wrote it.');
+            t(`This database was last stamped by ${writer}, which is newer than the running ${PLUGIN_VERSION}.`,`База записана более новой версией ${writer}. Запущена ${PLUGIN_VERSION}.`),
+            t('Data stays compatible while the schema matches; upgrade the plugin to get the behaviour that wrote it.','При совпадении схемы данные совместимы. Обновите плагин до той же версии.'));
         },'.memory/runtime/state.sqlite');
         records=attempt('records',()=>store!.inspectRecords());
         attempt('learning ledger',()=>{
@@ -84,32 +97,33 @@ export function diagnoseMemory(root:string):DoctorReport {
           for(const row of records!) {
             if(row.data.status==='retired' || !row.data.source.episode) continue;
             const source=store!.episode(row.data.source.episode);
-            const problem=!source ? 'Source episode is missing.'
-              : typeof source.text!=='string' || !source.text.includes(row.data.source.quote) ? 'Saved quote is absent from its source episode.'
+            const problem=!source ? t('Source episode is missing.','Нет исходного сообщения.')
+              : typeof source.text!=='string' || !source.text.includes(row.data.source.quote) ? t('Saved quote is absent from its source episode.','Цитата не найдена в исходном сообщении.')
               : row.data.kind==='decision' && ['accepted','rejected'].includes(row.data.status) && source.role!=='user'
-                ? `${row.data.status==='accepted'?'Accepted':'Rejected'} decision no longer has a user source.` : undefined;
+                ? t(`${row.data.status==='accepted'?'Accepted':'Rejected'} decision no longer has a user source.`,'Решение больше не подтверждено сообщением пользователя.') : undefined;
             if(problem) add('warning','EPISODE_EVIDENCE_INVALID',row.id,problem,
-              'Inspect the original message and record history. Restore verified evidence or explicitly revise the record; do not invent a replacement quote.');
+              t('Inspect the original message and record history. Restore verified evidence or explicitly revise the record; do not invent a replacement quote.','Сверьте оригинал и историю записи. Восстановите подтверждение или исправьте запись, не придумывая цитату.'));
           }
         });
         const projection=attempt('readable registry',()=>projectionStatus(store!.db,root));
         if(projection && (projection.state==='conflict' || projection.state==='pending'))
-          add('warning','PROJECTION_'+projection.state.toUpperCase(),projection.path,projection.error ?? 'Readable registry is not synchronized.',
-            'Preserve and reconcile any manual edits, then run /huimem sync. Doctor does not publish files.');
+          add('warning','PROJECTION_'+projection.state.toUpperCase(),projection.path,t(projection.error ?? 'Readable registry is not synchronized.','Текстовая копия реестра не синхронизирована.'),
+            t('Preserve and reconcile any manual edits, then run /huimem sync. Doctor does not publish files.','Сохраните и согласуйте ручные правки, затем выполните /huimem sync. Диагностика не публикует файлы.'));
         if(projection?.state==='empty' && existsSync(resolve(root,'.memory/RECORDS.md')))
-          add('warning','EXTERNAL_SNAPSHOT','.memory/RECORDS.md','The snapshot has no matching local registry.',
-            'Keep the file separately. Check original documents or a verified database backup; do not import snapshots as evidence.');
+          add('warning','EXTERNAL_SNAPSHOT','.memory/RECORDS.md',t('The snapshot has no matching local registry.','Для этого файла нет соответствующего локального реестра.'),
+            t('Keep the file separately. Check original documents or a verified database backup; do not import snapshots as evidence.','Сохраните файл отдельно. Сверьте оригиналы или проверенную копию базы. Не используйте пересказ как источник.'));
       }
     } finally {store?.close();}
   } else {
     report.unavailable.push('database');
-    add('warning','MEMORY_DATABASE_MISSING','.memory/runtime/state.sqlite','No memory database exists yet.',
-      historyGap(root) ? 'Open /huimem to restore a trusted local backup or start from documents. Markdown is not a history backup.'
-        : 'Start a normal OMP conversation in this project to initialize memory; doctor does not create a database.');
+    add('warning','MEMORY_DATABASE_MISSING','.memory/runtime/state.sqlite',t('No memory database exists yet.','Локальной базы памяти ещё нет.'),
+      gap ? t('Open /huimem to restore a trusted local backup or start from documents. Markdown is not a history backup.','Откройте /huimem и восстановите доверенную копию или начните с документов. Markdown не заменяет историю.')
+        : t('Start a normal OMP conversation in this project to initialize memory; doctor does not create a database.','Для создания базы отправьте обычное сообщение в OMP. Диагностика базу не создаёт.'));
   }
   if(records) for(const r of records) {
     if(r.data.status!=='retired' && r.staleReasons.length)
-      add('warning','STALE_RECORD',r.id,r.staleReasons.join('; '),'Recall this record and recheck its original sources before saving a corrected version.');
+      add('warning','STALE_RECORD',r.id,t(r.staleReasons.join('; '),'Запись устарела. Изменились источники или зависимости.'),
+        t('Recall this record and recheck its original sources before saving a corrected version.','Откройте запись и сверьте оригиналы перед сохранением новой версии.'));
   }
   const settings=attempt('settings',()=>{
     if(existsSync(resolve(root,'.memory/settings.json'))) {
@@ -123,26 +137,26 @@ export function diagnoseMemory(root:string):DoctorReport {
         const l=LIMITS[key];
         if(raw[key]!==undefined && raw[key]!==used[key])
           add('warning','SETTING_ADJUSTED','.memory/settings.json',
-            `${key} ${settingValue(raw[key])} is not an integer within ${l.min}–${l.max}; ${used[key]} is used.`,
-            `Set ${key} with /huimem ${key==='recallBudget' ? 'recall' : 'limit'} or the settings screen, which apply the same limits.`);
+            t(`${key} ${settingValue(raw[key])} is not an integer within ${l.min}–${l.max}; ${used[key]} is used.`,`${key}: вместо ${settingValue(raw[key])} используется ${used[key]}. Нужное целое число: ${l.min}–${l.max}.`),
+            t(`Set ${key} with /huimem ${key==='recallBudget' ? 'recall' : 'limit'} or the settings screen, which apply the same limits.`,`Настройте ${key} через /huimem.`));
       }
     }
     return readSettings(root);
   },'.memory/settings.json');
   if(settings && !settings.enabled)
-    add('info','PROJECT_MEMORY_OFF','.memory/settings.json','Memory is switched off in this project; nothing is injected, recorded or saved.',
-      'Open /huimem and select Resume memory. Saved records and files are untouched while it is off.');
+    add('info','PROJECT_MEMORY_OFF','.memory/settings.json',t('Memory is switched off in this project; nothing is injected, recorded or saved.','Память выключена. Контекст не подставляется, запись остановлена.'),
+      t('Open /huimem and select Resume memory. Saved records and files are untouched while it is off.','Возобновите память через /huimem. При отключении данные не удаляются.'));
   // Добавленный документ, которого нет на диске, меняет хеш набора и делает записи STALE
   // без видимой причины: пусть это будет названо.
   if(settings) for(const path of settings.documents) {
     if(!existsSync(resolve(root,path)))
-      add('warning','DOCUMENT_MISSING',path,'A document added to the canonical set does not exist.',
-        'Create the file or drop it with /huimem exclude <path>. While it is missing it counts as empty in the set hash.');
+      add('warning','DOCUMENT_MISSING',path,t('A document added to the canonical set does not exist.','Документ из обязательного набора не найден.'),
+        t('Create the file or drop it with /huimem exclude <path>. While it is missing it counts as empty in the set hash.','Создайте файл или исключите его через /huimem exclude <путь>. Пока он не найден, учитывается как пустой.'));
   }
   if(records && settings) for(const id of settings.required) {
     const row=records.find(r=>r.id===id);
-    if(!row || row.data.status==='retired') add('warning','REQUIRED_UNAVAILABLE',id,row ? 'Required record is retired.' : 'Required record is missing.',
-      'Review the required list with /huimem require. Restore the intended record or explicitly unrequire it.');
+    if(!row || row.data.status==='retired') add('warning','REQUIRED_UNAVAILABLE',id,row ? t('Required record is retired.','Обязательная запись выведена из обращения.') : t('Required record is missing.','Обязательная запись не найдена.'),
+      t('Review the required list with /huimem require. Restore the intended record or explicitly unrequire it.','Сверьте список через /huimem. Восстановите запись или уберите её из обязательных.'));
   }
   // Each ADR is read on its own: one oversized or unreadable document must not hide findings for the others.
   attempt('ADR basis',gap=>{
@@ -152,28 +166,28 @@ export function diagnoseMemory(root:string):DoctorReport {
       : [...new Bun.Glob('.memory/adr/**').scanSync({cwd:root,onlyFiles:false,followSymlinks:false})]
         .map(p=>p.split('\\').join('/')).filter(p=>lstatSync(resolve(root,p)).isSymbolicLink()).sort();
     for(const link of links)
-      add('warning','ADR_NOT_CHECKED',link,'Link in the ADR directory is not followed; documents behind it are not checked.',
-        'Keep project ADRs as regular files inside .memory/adr, or move the link out of that directory.');
-    if(links.length) gap(`${links.length} link(s) not followed`);
+      add('warning','ADR_NOT_CHECKED',link,t('Link in the ADR directory is not followed; documents behind it are not checked.','Документы за ссылкой в каталоге ADR не проверены.'),
+        t('Keep project ADRs as regular files inside .memory/adr, or move the link out of that directory.','Храните ADR как обычные файлы в .memory/adr или вынесите ссылку из каталога.'));
+    if(links.length) gap(t(`${links.length} link(s) not followed`,`пропущено ссылок: ${links.length}`));
     const paths=listAdrs(root);
     let unreadable=0;
     for(const path of paths) {
       try {
         if(!readBasis(text(path)).section)
-          add('warning','ADR_WITHOUT_BASIS',path,'No basis section is present.',
-            'Run /huimem adr-audit to inspect possible migration. Existing basis sections are not authenticated by doctor.');
+          add('warning','ADR_WITHOUT_BASIS',path,t('No basis section is present.','Нет раздела с основаниями решения.'),
+            t('Run /huimem adr-audit to inspect possible migration. Existing basis sections are not authenticated by doctor.','Проверьте варианты переноса через /huimem adr-audit. Подлинность существующих оснований не проверяется.'));
       } catch(error) {
         unreadable++;
         const d=memoryToolError(error).details;
-        add('error',d.code,path,d.message,d.fix);
+        add('error',d.code,path,t(d.message,'Не удалось прочитать ADR.'),t(d.fix,'Проверьте размер, формат и доступность файла.'));
       }
     }
-    if(unreadable) gap(`${unreadable} of ${paths.length} unreadable`);
+    if(unreadable) gap(t(`${unreadable} of ${paths.length} unreadable`,`не читаются: ${unreadable} из ${paths.length}`));
   },'.memory/adr');
   if(existsSync(resolve(root,'.memory/architecture.json'))) attempt('architecture',()=>{
     const result=architectureCheck(root,json('.memory/architecture.json','INVALID_POLICY'));
     if(result.configured && !result.ok) for(const failure of result.failures)
-      add('warning','ARCHITECTURE_FAILED','.memory/architecture.json',failure,'Inspect /huimem arch and reconcile the code with the project policy.');
+      add('warning','ARCHITECTURE_FAILED','.memory/architecture.json',failure,t('Inspect /huimem arch and reconcile the code with the project policy.','Сверьте код с правилами проекта через /huimem arch.'));
   },'.memory/architecture.json');
   if(existsSync(resolve(root,'.memory/todo.json'))) attempt('task file',()=>{
     const todo=json('.memory/todo.json','INVALID_TODO');
@@ -187,43 +201,58 @@ export function diagnoseMemory(root:string):DoctorReport {
       if(!records) continue;
       const row=records.find(r=>r.id===task.id);
       if(row && row.data.kind!=='task')
-        add('warning','TASK_ID_KIND_DIFFERS',task.id,`todo.json lists a task, but the registry record with this ID is a ${row.data.kind}.`,
-          'Check which item the ID should name; rename one of them intentionally. Neither copy is changed automatically.');
+        add('warning','TASK_ID_KIND_DIFFERS',task.id,t(`todo.json lists a task, but the registry record with this ID is a ${row.data.kind}.`,`В todo.json это задача, в реестре тип записи — ${row.data.kind}.`),
+          t('Check which item the ID should name; rename one of them intentionally. Neither copy is changed automatically.','Сверьте ID и при необходимости переименуйте одну из записей. Автозамены нет.'));
       else if(!row) fileOnly.push(task.id);
       else if(row.data.status!==task.status)
-        add('warning','TASK_STATE_DIFFERS',task.id,`todo.json: ${task.status}; registry: ${row.data.status}.`,
-          'Compare todo.json with the task record and its source; reconcile intentionally. Neither copy is overwritten automatically.');
+        add('warning','TASK_STATE_DIFFERS',task.id,`todo.json: ${task.status}; ${t('registry','реестр')}: ${row.data.status}.`,
+          t('Compare todo.json with the task record and its source; reconcile intentionally. Neither copy is overwritten automatically.','Сверьте todo.json с задачей и её источником, согласуйте состояние вручную.'));
     }
     if(!records) return;
     // Membership gaps are aggregated: the plugin does not sync the two task lists, so per-ID findings would
     // crowd status conflicts out of the 50-finding output in any project that only uses one of them.
-    const listed=(ids:string[])=>ids.slice(0,10).join(', ')+(ids.length>10 ? ` and ${ids.length-10} more` : '');
+    const listed=(ids:string[])=>ids.slice(0,10).join(', ')+(ids.length>10 ? t(` and ${ids.length-10} more`,` и ещё ${ids.length-10}`) : '');
     if(fileOnly.length)
-      add('warning','TASKS_NOT_IN_REGISTRY','.memory/todo.json',`${fileOnly.length} todo.json task(s) have no registry record: ${listed(fileOnly)}.`,
-        'Decide whether these tasks should be saved as task records; doctor does not synchronize the two representations.');
+      add('warning','TASKS_NOT_IN_REGISTRY','.memory/todo.json',t(`${fileOnly.length} todo.json task(s) have no registry record: `,`Задачи только в todo.json (${fileOnly.length}): `)+listed(fileOnly)+'.',
+        t('Decide whether these tasks should be saved as task records; doctor does not synchronize the two representations.','Решите, нужны ли эти задачи в реестре. Автосинхронизации нет.'));
     const registryOnly=records.filter(r=>r.data.kind==='task' && r.data.status!=='retired' && !seen.has(r.id)).map(r=>r.id);
     if(registryOnly.length)
       add(seen.size ? 'warning' : 'info','TASKS_NOT_IN_TODO','.memory/todo.json',
-        `${registryOnly.length} registry task(s) are absent from ${seen.size ? '' : 'the empty '}todo.json: ${listed(registryOnly)}.`,
-        'Decide whether these tasks belong in the task file; doctor does not synchronize the two representations.');
+        t(`${registryOnly.length} registry task(s) are absent from ${seen.size ? '' : 'the empty '}todo.json: `,`Задачи только в реестре (${registryOnly.length}): `)+listed(registryOnly)+'.',
+        t('Decide whether these tasks belong in the task file; doctor does not synchronize the two representations.','Решите, нужны ли эти задачи в todo.json. Автосинхронизации нет.'));
   },'.memory/todo.json');
   else if(records?.some(r=>r.data.kind==='task' && r.data.status!=='retired'))
-    add('warning','TODO_FILE_MISSING','.memory/todo.json','Registry tasks exist but the task file is absent.','Review the project task-file convention before recreating it.');
+    add('warning','TODO_FILE_MISSING','.memory/todo.json',t('Registry tasks exist but the task file is absent.','В реестре есть задачи, но нет файла задач.'),t('Review the project task-file convention before recreating it.','Сверьте правила проекта перед восстановлением файла.'));
   // Вопросы без ответа — состояние работы, а не замечание: их называют, чтобы «ждём пользователя»
   // было видно в диагностике так же, как в блоке, а не только в прозе документов.
   const open=records?.filter(r=>r.data.kind==='question' && r.data.status==='open').map(r=>r.id) ?? [];
   if(open.length)
-    add('info','QUESTIONS_OPEN','registry',`${open.length} question(s) are waiting for the user: ${open.slice(0,10).join(', ')}${open.length>10 ? ` and ${open.length-10} more` : ''}.`,
-      'Ask them, then save each question again as answered with links to the records the answer produced, or as dropped.');
+    add('info','QUESTIONS_OPEN',t('registry','реестр'),t(`${open.length} question(s) are waiting for the user: `,`Ожидают ответа пользователя (${open.length}): `)+open.slice(0,10).join(', ')+(open.length>10 ? t(` and ${open.length-10} more`,` и ещё ${open.length-10}`) : '')+'.',
+      t('Ask them, then save each question again as answered with links to the records the answer produced, or as dropped.','Задайте вопросы. Сохраните ответы со ссылками на записи или отметьте вопросы как снятые.'));
   const answered=records?.filter(r=>r.data.kind==='question' && r.data.status==='answered' && !r.data.links?.length).map(r=>r.id) ?? [];
   if(answered.length)
-    add('warning','ANSWER_WITHOUT_RECORD','registry',`${answered.length} answered question(s) link to no record: ${answered.slice(0,10).join(', ')}.`,
-      'An answer that changed nothing in the registry is lost on the next session: save what it decided, or say in the question text that it changed nothing.');
+    add('warning','ANSWER_WITHOUT_RECORD',t('registry','реестр'),t(`${answered.length} answered question(s) link to no record: `,`Ответы без ссылки на запись (${answered.length}): `)+answered.slice(0,10).join(', ')+'.',
+      t('An answer that changed nothing in the registry is lost on the next session: save what it decided, or say in the question text that it changed nothing.','Сохраните принятое решение или укажите в вопросе, что ответ ничего не изменил.'));
   return report;
 }
 
-export function formatDoctor(report:DoctorReport):string {
+export function formatDoctor(report:DoctorReport,ru=false):string {
   const issues=report.issues.slice(0,50);
+  if(ru) {
+    const names:Record<string,string>={database:'база',records:'записи',settings:'настройки',architecture:'архитектура','plugin version':'версия плагина',
+      'learning ledger':'журнал обучения','episode evidence':'цитаты из сообщений','readable registry':'копия реестра','ADR basis':'основания ADR','task file':'файл задач'};
+    const list=(items:string[])=>items.map(s=>s.replace(/^[^(]*\w/,k=>names[k]??k)).join(', ');
+    const severity={error:'ОШИБКА',warning:'ВНИМАНИЕ',info:'СПРАВКА'};
+    return [
+      'Диагностика huimem — без изменений. Для модели доступна та же проверка: project_memory op=doctor.',
+      report.issues.length ? `Замечаний: ${report.issues.length}.` : 'В выполненных проверках замечаний нет. Смысл записей не проверялся.',
+      `Проверено: ${list(report.checked)||'нет'}.`,
+      ...(report.partial.length ? ['Частично: '+list(report.partial)+'.'] : []),
+      ...(report.unavailable.length ? ['Недоступно: '+list(report.unavailable)+'.'] : []),
+      ...issues.map(i=>`${severity[i.severity]} ${i.code} — ${i.target}\n  ${i.message}\n  Что сделать: ${i.fix}`),
+      ...(report.issues.length>issues.length ? [`Не показано: ${report.issues.length-issues.length}. Устраните указанные проблемы и повторите проверку.`] : []),
+    ].join('\n');
+  }
   return [
     // ЗАМЕРЕНО 2026-10-19 на живом HUICAD (audit/huicad-after-0.6.7): op=doctor вышел в 0.6.7 и
     // не был вызван ни разу — за день пять запусков через `bun -e` с импортом doctor.ts, потому

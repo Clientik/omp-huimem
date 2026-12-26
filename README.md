@@ -16,7 +16,7 @@ Install the current `main` branch once for your OMP profile:
 omp plugin install github:Clientik/omp-huimem#main
 ```
 
-Open OMP in the project root and type **`/huimem`**. Choose **Enable with auto learning** to save context and periodically review messages with the current model. Reviews use extra turns. The budget is checked between reviews, not during them.
+Open OMP in the project root, choose English or Russian and type **`/huimem`**. **Enable with auto learning** saves context and reviews messages with the current model. Reviews use extra turns. The budget is checked between reviews, not during them.
 
 Prefer to review messages yourself? Choose **Enable memory only**. The curator may still ask the model for draft suggestions. **Skip** leaves the project untouched.
 
@@ -24,7 +24,7 @@ Setup adds missing starter files, excludes local history from Git and turns off 
 
 ## Work as usual
 
-Relevant records return automatically. The footer shows review progress and flags issues. Open **`/huimem`** to see what was saved or follow a recommendation. You can defer it with **Later**. After cloning a project, the menu can help you restore local history from a backup.
+Relevant records return automatically. The footer shows review progress and flags issues. Open **`/huimem`** to see what was saved or follow a recommendation. Under **More**, change the language or [transfer history](docs/GUIDE.md#transfer) through a trusted private repository.
 
 History stays in `.memory/runtime/`. Review project files before sharing them. With a cloud model, context and messages selected for review reach that provider. Personal memory is a separate opt-in. A matching quote shows where a claim came from, not that it is true.
 

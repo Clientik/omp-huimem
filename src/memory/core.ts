@@ -137,7 +137,7 @@ export function safePath(root: string, path: string): string {
 function sourceText(root: string, path: string) {
   const full = safePath(root, path);
   const rel=relative(realpathSync(root),full).replaceAll('\\','/').toLowerCase();
-  if(rel==='.memory/records.md' || rel.startsWith('.memory/wiki/') || rel.startsWith('.memory/runtime/')
+  if(rel==='.memory/records.md' || rel==='.memory/transfer.huimem' || rel.startsWith('.memory/wiki/') || rel.startsWith('.memory/runtime/')
     || (rel.startsWith('.memory/archive/records-') && rel.endsWith('.md')))
     throw new Error('SOURCE_DERIVED: generated memory and runtime are not independent evidence; use the original episode or file');
   if (statSync(full).size > 1024 * 1024) throw new Error('SOURCE: file exceeds 1 MiB');

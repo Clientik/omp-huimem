@@ -39,6 +39,7 @@ const FIXES: Record<string,string> = {
   COMMITS_PAUSED: 'Ask the user to run /huimem resume if saving should resume. Reads remain available; repeated commit calls will not clear the pause.',
   PROJECT_MEMORY_NOT_ENABLED: 'Ask the user to open /huimem in the project root and choose whether to enable memory. Never initialize it yourself.',
   PROJECT_HISTORY_MISSING: 'Ask the user to open /huimem to restore the project backup or start from its documents. Do not initialize a database, edit snapshots or infer original messages from Markdown.',
+  GIT_LFS_POINTER: 'Stop. The checkout has only the Git LFS pointer. Preserve the local runtime and ask the user to close OMP and run git lfs pull. Never initialize over it.',
   PROJECT_MEMORY_OFF: 'Only the user can resume project memory from /huimem. Otherwise continue without memory and do not write .memory files by hand.',
   INVALID_MEMORY_SCOPE: 'Use scope=project (the default), personal, or session. Scope does not accept a filesystem root or enable personal memory.',
   PERSONAL_MEMORY_NOT_ENABLED: 'Ask the human to run /huimem personal on in this OMP profile. Project files and model tool calls cannot enable personal memory.',

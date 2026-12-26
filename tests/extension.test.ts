@@ -2299,13 +2299,14 @@ test.each(['write refused','INVALID_TASK_SCOPE: misleading trigger label'])('a S
 });
 
 // Экран настроек в интерактивном терминале: сценарий нажатий подаётся вместо пользователя.
-function scriptedUi(f: any, answers: any[]) {
+function scriptedUi(f: any, answers: any[], includeLanguage=false) {
   const screens: { title: string; labels: string[]; initialIndex?: number }[] = [];
   const labelsOf = (items: any[]) => items.map(i => typeof i === 'string' ? i : i.label);
   f.ctx.mode = 'tui';
   f.ctx.ui = {
     notify: (s: string) => f.notices.push(s),
     select: async (title: string, items: any[], opts?: any) => {
+      if (!includeLanguage && labelsOf(items).includes('Русский') && labelsOf(items).includes('English')) return 'English';
       screens.push({ title, labels: labelsOf(items), initialIndex: opts?.initialIndex });
       const a = answers.shift();
       return typeof a === 'function' ? a(labelsOf(items)) : a;
@@ -2316,6 +2317,101 @@ function scriptedUi(f: any, answers: any[]) {
   return screens;
 }
 const starting = (prefix: string) => (labels: string[]) => labels.find(l => l.startsWith(prefix));
+
+test('language selection is profile-owned, survives restart and never translates stored text or changes settings',async()=>{
+  const f=fixture(),newWindow=fixture();
+  try {
+    const quote='Keep English words like Back and Auto learning verbatim.';
+    const store=new MemoryStore(f.dir);
+    try {
+      const episode=store.capture('seed','user',quote);
+      store.commit('seed',[{id:'labels',text:quote,kind:'fact',status:'active',expectedVersion:0,source:{episode,quote}}],'UI');
+    } finally {store.close();}
+    const first=scriptedUi(f,['Русский',starting('Что сохранено'),starting('1.')],true);
+    await f.commands.huimem.handler('',f.ctx);
+    expect(first[0].labels).toContain('English');
+    expect(first[0].labels).toContain('Русский');
+    expect(first[1].labels.join(' ')).toContain('Автообучение');
+    expect(f.notices.at(-1)?.content).toContain(quote);
+    expect(existsSync(join(f.dir,'.memory/settings.json'))).toBe(false);
+    expect(existsSync(join(f.dir,'agent-profile/huimem/permissions.json'))).toBe(false);
+    install(newWindow.pi,{agentDir:join(f.dir,'agent-profile')});
+    const screens=scriptedUi(newWindow,[starting('Ещё'),'Language / Язык','English'],true);
+    let footer='';
+    newWindow.ctx.ui.setStatus=(_:string,text?:string)=>{footer=text??'';};
+    await newWindow.handlers.session_start({},newWindow.ctx);
+    expect(newWindow.notices.map(String).join(' ')).toContain('Автообучение');
+    await memoryBlock(newWindow,'Проверка');
+    await newWindow.handlers.session_stop({},newWindow.ctx);
+    expect(footer).toContain('зап.');
+    await newWindow.commands.huimem.handler('',newWindow.ctx);
+    expect(screens[0].labels.join(' ')).toContain('Автообучение');
+    expect(screens[1].labels.join(' ')).toContain('Перенос памяти');
+    const changed=scriptedUi(newWindow,['Close'],true);
+    await newWindow.commands.huimem.handler('',newWindow.ctx);
+    expect(changed[0].labels).toContain('What was saved');
+  }finally{newWindow.clean();f.clean();}
+});
+
+test('first launch asks for a language only in the main TUI; Escape is not consent',async()=>{
+  const f=fixture();
+  try {
+    const screens=scriptedUi(f,[undefined,'Русский',undefined],true);
+    for (const mode of ['print','rpc','json']) await f.handlers.session_start({},{...f.ctx,mode});
+    await f.handlers.session_start({},{...f.ctx,agent:{kind:'sub'}});
+    expect(screens).toHaveLength(0);
+    await f.handlers.session_start({},f.ctx);
+    expect(screens[0].labels).toContain('Русский');
+    expect(existsSync(join(f.dir,'agent-profile'))).toBe(false);
+    expect(existsSync(join(f.dir,'.memory/runtime'))).toBe(false);
+    await f.commands.huimem.handler('',f.ctx);
+    expect(screens[2].labels.join(' ')).toContain('Автообучение');
+  }finally{f.clean();}
+});
+
+test('a Git LFS pointer is not a database or permission to create a new history',async()=>{
+  const f=fixture();
+  try {
+    const db=join(f.dir,'.memory/runtime/state.sqlite'),pointer=`version https://git-lfs.github.com/spec/v1\noid sha256:${'a'.repeat(64)}\nsize 98304\n`;
+    mkdirSync(join(f.dir,'.memory/runtime'));
+    writeFileSync(db,pointer);
+    const screens=scriptedUi(f,['English'],true);
+    await f.commands.huimem.handler('',f.ctx);
+    expect(screens).toHaveLength(1);
+    expect(f.notices.join(' ')).toContain('git lfs pull');
+    expect((await f.tools.project_memory.execute('read',{op:'status'},null,null,f.ctx)).details.code).toBe('GIT_LFS_POINTER');
+    expect(readFileSync(db,'utf8')).toBe(pointer);
+    expect(existsSync(db+'-wal')).toBe(false);
+  }finally{f.clean();}
+});
+
+test('transfer menu requires explicit consent on both devices, protects the export and restores the original quote',async()=>{
+  const a=fixture(),b=fixture();
+  try {
+    const quote='Only signed builds.',file='.memory/transfer.huimem';
+    const s=new MemoryStore(a.dir);
+    try {
+      const episode=s.capture('seed','user',quote);
+      s.commit('seed',[{id:'release',text:quote,kind:'fact',status:'active',expectedVersion:0,source:{episode,quote}}],'Policy');
+    }finally{s.close();}
+    for(const consent of [false,true]) {
+      scriptedUi(a,['More','Transfer memory',starting('Prepare'),consent]);
+      await a.commands.huimem.handler('',a.ctx);
+      expect(existsSync(join(a.dir,file))).toBe(consent);
+    }
+    expect((await a.handlers.tool_call({toolName:'write',input:{path:file}},a.ctx))?.block).toBe(true);
+    writeFileSync(join(b.dir,file),readFileSync(join(a.dir,file)));
+    await b.handlers.before_agent_start({prompt:'Do not overwrite incoming history'},b.ctx);
+    for(const consent of [false,true]) {
+      scriptedUi(b,['Import Git snapshot',starting('Import'),consent]);
+      await b.commands.huimem.handler('',b.ctx);
+      expect(existsSync(join(b.dir,'.memory/runtime/state.sqlite'))).toBe(consent);
+    }
+    const item=await b.tools.project_memory.execute('read',{op:'recall',id:'release'},null,null,b.ctx);
+    expect(item.details.source.quote).toBe(quote);
+    expect(existsSync(join(b.dir,'.memory/settings.json'))).toBe(false);
+  }finally{b.clean();a.clean();}
+});
 
 test('/huimem opens a settings screen in the terminal and applies choices through the same checks', async () => {
   const read = (dir: string) => JSON.parse(readFileSync(join(dir, '.memory/settings.json'), 'utf8'));
@@ -3130,7 +3226,7 @@ test('a checkout offers setup in the footer only; deferring and opting out canno
     await f.commands.huimem.handler('',f.ctx);
     await f.handlers.before_agent_start({prompt:'Read code.'},f.ctx);
     expect(line).toBe('');
-    expect(existsSync(join(f.dir,'agent-profile'))).toBe(false);
+    expect(existsSync(join(f.dir,'agent-profile/huimem/skip-setup'))).toBe(false);
     const offer=show([starting("Don't suggest")]);
     await f.commands.huimem.handler('',f.ctx);
     expect(offer[0].labels.some(l=>l.startsWith("Don't suggest"))).toBe(true);
@@ -3286,14 +3382,14 @@ test('a checkout change invalidates a settled quality result without a model tur
   }finally{s.close();f.clean();}
 });
 
-test.each(['Skip',undefined])('declining setup (%s) leaves an unrelated folder, OMP and the profile untouched',async(answer)=>{
+test.each(['Skip',undefined])('declining setup (%s) leaves an unrelated folder, OMP and personal permissions untouched',async(answer)=>{
   const f=fixture();try {
     rmSync(join(f.dir,'.memory'),{recursive:true});
     const screens=scriptedUi(f,[answer]);
     await f.commands.huimem.handler('',f.ctx);
     expect(screens[0].title).toContain(f.dir);
     expect(screens[0].labels).toContain('Skip');
-    for(const path of ['.memory','.omp','AGENTS.md','.gitignore','Makefile','agent-profile'])
+    for(const path of ['.memory','.omp','AGENTS.md','.gitignore','Makefile','agent-profile/huimem/permissions.json'])
       expect(existsSync(join(f.dir,path))).toBe(false);
     expect(f.notices).toEqual([]);
   }finally{f.clean();}
@@ -3331,7 +3427,7 @@ test('guided setup enables bounded adaptive learning but neither launches a revi
     expect(draft).toContain('initmem');
     expect(screens[1].labels).toContain('Skip');
     expect(f.notices.some(n=>n.customType==='huimem-learn'||String(n.content??n).includes('Auto learning: OFF'))).toBe(false);
-    expect(existsSync(join(f.dir,'agent-profile'))).toBe(false);
+    expect(existsSync(join(f.dir,'agent-profile/huimem/permissions.json'))).toBe(false);
     expect(await memoryBlock(f,'Start project work')).toContain('Memory ready');
   }finally{f.clean();}
 });
