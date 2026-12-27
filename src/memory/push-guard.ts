@@ -39,16 +39,23 @@ const guards=[guard(false),guard(true),guard(false,true),guard(true,true)];
 const lfs=/^#!\/bin\/sh\r?\ncommand -v git-lfs >\/dev\/null 2>&1 \|\| \{ [^\r\n]+; exit 2; \}\r?\ngit lfs pre-push "\$@"\r?\n?$/;
 export type PushGuard={state:'unavailable'|'custom'|'off'|'on'|'legacy';path?:string;content?:string;tracked:boolean};
 
+const git=(root:string,args:string[])=>spawnSync('git',['--no-optional-locks','-c','core.fsmonitor=false','-C',root,...args],
+  {encoding:'utf8',timeout:3000,windowsHide:true,maxBuffer:16384});
+
+export function tracksDatabase(root:string) {
+  const result=git(root,['ls-files','--','.memory/runtime/state.sqlite']);
+  return result.status===0 ? result.stdout.length>0 : undefined;
+}
+
 // Never install into a global hooksPath, a shared worktree, an ancestor checkout
-// or a link. Git runs only for an explicit human visit to the transfer screen.
+// or a link. Inspect hooks only on an explicit visit to the transfer screen.
 export function pushGuard(root:string):PushGuard {
   const unavailable:PushGuard={state:'unavailable',tracked:false};
   if(!lstatSync(resolve(root,'.git'),{throwIfNoEntry:false})?.isDirectory()) return unavailable;
-  const git=(args:string[])=>spawnSync('git',['--no-optional-locks','-C',root,...args],{encoding:'utf8',timeout:3000,windowsHide:true,maxBuffer:16384});
-  const result=git(['rev-parse','--absolute-git-dir','--path-format=absolute','--git-path','hooks/pre-push']);
+  const result=git(root,['rev-parse','--absolute-git-dir','--path-format=absolute','--git-path','hooks/pre-push']);
   if(result.status!==0) return unavailable;
   const [dir,hook]=result.stdout.trim().split(/\r?\n/);
-  const tracked=git(['ls-files','--error-unmatch','--','.memory/runtime/state.sqlite']).status===0;
+  const tracked=tracksDatabase(root)===true;
   const custom:PushGuard={state:'custom',tracked};
   if(!hook || resolve(dir)!==resolve(root,'.git') || resolve(hook)!==resolve(root,'.git/hooks/pre-push')) return custom;
   const path=guardScopePath(hook),st=lstatSync(path,{throwIfNoEntry:false});

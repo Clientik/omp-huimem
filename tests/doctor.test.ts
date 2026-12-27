@@ -1,5 +1,6 @@
 import {test,expect} from 'bun:test';
 import {Database} from 'bun:sqlite';
+import {execFileSync} from 'node:child_process';
 import {mkdtempSync,mkdirSync,writeFileSync,readFileSync,existsSync,rmSync,symlinkSync} from 'node:fs';
 import {join} from 'node:path';
 import {MemoryStore} from '../src/memory/core';
@@ -45,6 +46,29 @@ test('a checkout with an LFS pointer and local WAL needs offline reconciliation,
   expect(readFileSync(db,'utf8')).toBe(pointer);
   expect(readFileSync(db+'-wal','utf8')).toBe('local changes');
   expect(existsSync(db+'-shm')).toBe(false);
+}));
+
+test('doctor warns about Git replacing live memory, but not for a transfer snapshot alone',()=>fixture(dir=>{
+  enable(dir);
+  const git=(...args:string[])=>execFileSync('git',['-C',dir,...args]);
+  git('init','-q');
+  const s=new MemoryStore(dir);
+  try {s.commit('r',[seed(s)],'saved');} finally {s.close();}
+  const db='.memory/runtime/state.sqlite',snapshot='.memory/transfer.huimem';
+  writeFileSync(join(dir,snapshot),'snapshot');
+  git('update-index','--add',snapshot);
+  expect(codes(dir)).not.toContain('GIT_TRACKED_DATABASE');
+  git('update-index','--add',db);
+  const before=readFileSync(join(dir,'.git/index'));
+  const issue=diagnoseMemory(dir).issues.find(i=>i.code==='GIT_TRACKED_DATABASE');
+  expect(issue?.target).toBe(db);
+  expect(issue?.fix).toContain('WAL');
+  writeFileSync(join(dir,'.memory/RECORDS.md'),'Partially checked-out copy');
+  const conflict=diagnoseMemory(dir).issues.find(i=>i.code==='PROJECTION_CONFLICT');
+  expect(conflict?.fix).not.toContain('/huimem sync');
+  expect(readFileSync(join(dir,'.memory/RECORDS.md'),'utf8')).toBe('Partially checked-out copy');
+  expect(readFileSync(join(dir,'.git/index'))).toEqual(before);
+  expect(formatDoctor(diagnoseMemory(dir,true),true)).toContain('GIT_TRACKED_DATABASE');
 }));
 
 test.each(['pending','conflict'])('doctor reports %s publication without publishing or touching stored state',state=>fixture(dir=>{

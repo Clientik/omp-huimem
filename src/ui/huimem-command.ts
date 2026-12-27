@@ -64,6 +64,7 @@ export type CommandDeps = {
   // pause — локализованная причина остановки бюджета.
   language: UiLanguage;
   agentDir:()=>Promise<string>;
+  attachments:{readonly decided:boolean;reset:()=>void};
   transfer: (ctx: any) => Promise<void>;
 };
 
@@ -898,6 +899,10 @@ export function registerSettingsCommand(pi: any, deps: CommandDeps) {
       [t('Diagnostics','Диагностика'),t('Search index, readable registry, last memory block and OMP settings.','Поисковый индекс, читаемый реестр, последний блок памяти и настройки OMP.'),()=>diagnosticsScreen(ctx,view)],
       [t('Transfer memory','Перенос памяти'),t('Save the full memory database as a Git snapshot or load a snapshot into this project.','Сохранить всю базу памяти снимком в Git или загрузить снимок в этот проект.'),async()=>{await deps.transfer(ctx);return true;}],
       ['Language / Язык',t('Choose the language of huimem menus and messages.','Выбрать язык меню и сообщений huimem.'),async()=>{if(!deps.subagent(ctx)) await deps.language.choose(ctx);return true;}],
+      ...(deps.attachments.decided ? [[t('Reset attachment permissions','Сбросить доступ к вложениям'),
+        t('Forget approvals and refusals in this chat. The next request will ask again.',
+          'Забыть разрешения и отказы в этом чате. При следующем запросе плагин снова спросит.'),
+        async()=>{deps.attachments.reset();return true;}] as MenuItem] : []),
       ];
     });
   }

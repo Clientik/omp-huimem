@@ -9,6 +9,7 @@ import {readSettings,LIMITS} from './settings';
 import {PLUGIN_VERSION,compareVersions} from './version';
 import {learningNext} from './learning';
 import { historyGap, LFS_POINTER } from './project-entry';
+import { tracksDatabase } from './push-guard';
 
 const settingValue=(value:unknown) => typeof value==='number' && !Number.isFinite(value) ? String(value) : JSON.stringify(value);
 
@@ -53,6 +54,15 @@ export function diagnoseMemory(root:string,ru=false):DoctorReport {
       t('Open /huimem in the intended project root to enable memory.','Откройте /huimem в корне нужного проекта.'));
     return report;
   }
+  // A clean checkout says nothing about SQLite's open handles or its WAL.
+  // Keep this ahead of per-record findings, which may fill the report limit.
+  const tracked=existsSync(resolve(root,'.git')) && tracksDatabase(root);
+  if(tracked===undefined) report.unavailable.push('Git');
+  if(tracked) add('warning','GIT_TRACKED_DATABASE','.memory/runtime/state.sqlite',
+    t('Git tracks the live database. Even a fast-forward pull can partially update this checkout while OMP is running.',
+      'Git отслеживает рабочую базу. Даже pull --ff-only может обновить только часть файлов.'),
+    t('Do not pull or replace memory from this session. Close all OMP writers, back up the entire runtime including WAL on both devices, then compare histories offline.',
+      'Не выполняйте pull и не заменяйте память из этого сеанса. Закройте все окна проекта, сохраните весь runtime с WAL на обеих машинах и сверьте истории отдельно.'));
   let records:ReturnType<MemoryStore['inspectRecords']>|undefined;
   const gap=historyGap(root);
   if(gap==='sidecars') {
@@ -106,7 +116,12 @@ export function diagnoseMemory(root:string,ru=false):DoctorReport {
           }
         });
         const projection=attempt('readable registry',()=>projectionStatus(store!.db,root));
-        if(projection && (projection.state==='conflict' || projection.state==='pending'))
+        if(tracked && projection?.state==='conflict')
+          add('warning','PROJECTION_CONFLICT',projection.path,
+            t('The readable registry differs from the Git-tracked database.','Текстовый реестр расходится с рабочей базой в Git.'),
+            t('Preserve both versions. Check for an interrupted checkout before any sync or recovery.',
+              'Сохраните обе версии. Проверьте, не прервалось ли обновление Git, до синхронизации или восстановления.'));
+        else if(projection && (projection.state==='conflict' || projection.state==='pending'))
           add('warning','PROJECTION_'+projection.state.toUpperCase(),projection.path,t(projection.error ?? 'Readable registry is not synchronized.','Текстовая копия реестра не синхронизирована.'),
             t('Preserve and reconcile any manual edits, then run /huimem sync. Doctor does not publish files.','Сохраните и согласуйте ручные правки, затем выполните /huimem sync. Диагностика не публикует файлы.'));
         if(projection?.state==='empty' && existsSync(resolve(root,'.memory/RECORDS.md')))

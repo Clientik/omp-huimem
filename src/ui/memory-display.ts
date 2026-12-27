@@ -187,6 +187,9 @@ export function renderMemoryResult(result: { content: readonly { type: string; t
   if (options.expanded) return result.content.map(part => part.text ?? '').join('\n');
   if (reviewResult(result.details)) return;
   const label=ru?'Память проекта':'Project memory';
+  if(input.op==='attachments' && result.details && typeof result.details==='object' &&
+    'code' in result.details && result.details.code==='ATTACHMENT_DENIED')
+    return `${label} · ${ru?'Вложения не переданы':'No attachments shared'} · Ctrl+O`;
   if (result.isError) {
     const d=result.details;
     const code=d && typeof d==='object' && 'code' in d && typeof d.code==='string' ? d.code : 'MEMORY_ERROR';

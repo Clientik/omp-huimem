@@ -31,6 +31,31 @@ test('only an interactive main project session may ask to search past attachment
   }finally{f.clean();}
 });
 
+test('declining a search stays quiet until the operator resets access or switches sessions',async()=>{
+  const f=fixture();try {
+    const screens=scriptedUi(f,['More','Reset attachment permissions']);
+    let prompts=0;
+    f.ctx.model={provider:'local',id:'chat'};
+    f.ctx.ui.confirm=async()=>{prompts++;return false;};
+    const search=async(query:string)=>{
+      const r=await f.tools.project_memory.execute('search',{op:'attachments',action:'list',query},null,null,f.ctx);
+      expect(r.details.code).toBe('ATTACHMENT_DENIED');
+      expect(r.isError).not.toBe(true);
+    };
+    await search('first');
+    await f.handlers.before_agent_start({prompt:'Continue.'},f.ctx);
+    await search('second');
+    expect(prompts).toBe(1);
+    await f.commands.huimem.handler('',f.ctx);
+    expect(screens[1].labels).toContain('Reset attachment permissions');
+    await search('third');
+    expect(prompts).toBe(2);
+    await f.handlers.session_switch({},f.ctx);
+    await search('fourth');
+    expect(prompts).toBe(3);
+  }finally{f.clean();}
+});
+
 test('a project episode makes its images discoverable without sending the payload or disclosing the session address',async()=>{
   const f=fixture();try {
     const s=new MemoryStore(f.dir),session='867ab453-370d-7592-bdcc-ac7ffbea1074',hash='2b'.repeat(32);
@@ -1158,6 +1183,7 @@ test('op=doctor diagnoses without repairs and writes nothing',async()=>{
     const out=await f.tools.project_memory.execute('id',{op:'doctor'},null,null,f.ctx);
     expect(out.isError).not.toBe(true);
     const report=out.details;
+    expect(report.pluginVersion).toBe(PLUGIN_VERSION);
     expect(report.checked).toContain('database');
     expect(report.issues.some((i:any)=>i.code==='TASKS_NOT_IN_REGISTRY')).toBe(true);
     // Замечание называет и починку: именно строка Fix подняла модель на запись.
