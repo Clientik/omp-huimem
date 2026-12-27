@@ -6,7 +6,7 @@
 // прошлом ходу, и компакция могла перенести их в свою сводку. Без явной сводки изменений
 // модель продолжает работать по старым правилам, не зная, что они другие.
 // Соответствие package.json проверяет scripts/check-package.ts.
-export const PLUGIN_VERSION = '0.17.0';
+export const PLUGIN_VERSION = '0.18.0';
 
 // Одна строка на версию: только то, что меняет ПОВЕДЕНИЕ модели, уже видевшей прежний блок.
 // Не журнал изменений для человека — его место в README. Длина важна: строка попадает в блок.
@@ -43,6 +43,7 @@ export const UPGRADE_NOTES: Record<string, string> = {
   '0.16.0': 'when the user refers to a previous image, use project_memory op=attachments list then read with human consent. A caption is not an image. Never read or edit session archives yourself',
   '0.16.1': 'use attachments status for availability, not list/read. Check doctor before repository updates. Never pull over a live Git-tracked database, even on a clean branch',
   '0.17.0': 'on GIT_TRACKED_DATABASE use fetch only. The human can compare and combine compatible histories in /huimem → More → Transfer memory. Never bypass a blocked Git command, stage conversations or retry a paused push without approval',
+  '0.18.0': 'the human can pair two trusted checkouts for scheduled SSH sync of memory and closed OMP sessions. Do not start transfers, edit pairing files or resolve diverged histories yourself. A synced attachment still needs permission to view',
 };
 
 // Сравнение версий по числовым частям: 0.6.10 новее 0.6.9, строковое сравнение этого не даёт.

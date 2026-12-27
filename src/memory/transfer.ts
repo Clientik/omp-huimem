@@ -1,6 +1,6 @@
 import { Database } from 'bun:sqlite';
 import { createHash, randomUUID } from 'node:crypto';
-import { closeSync, copyFileSync, existsSync, fsyncSync, linkSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, renameSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
+import { closeSync, copyFileSync, existsSync, fsyncSync, linkSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, readSync, renameSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, relative, resolve } from 'node:path';
 import { RECORDS_PATH, stageProjection, syncProjection } from './projection';
@@ -145,7 +145,7 @@ function discoverWiki(base:string):{name:string;bytes:Buffer}[] {
   const pages:{name:string;bytes:Buffer}[]=[];
   for(const name of readdirSync(dir).sort()) {
     const path=join(dir,name), st=stat(path);
-    if(!WIKI_PATTERN.test(name) || !st?.isFile()) fail('TRANSFER_SOURCE',`unexpected entry "${name}" in the Wiki directory`);
+    if(!WIKI_PATTERN.test(name) || !st?.isFile() || st.nlink!==1) fail('TRANSFER_SOURCE',`unexpected entry "${name}" in the Wiki directory`);
     if(st.size>MAX_WIKI) fail('TRANSFER_LIMIT',`Wiki page ${name} exceeds ${MAX_WIKI} bytes`);
     pages.push({name,bytes:readFileSync(path)});
   }
@@ -200,9 +200,10 @@ export function saveRecovery(root:string,destination:string):TransferSummary {
   return writeTransfer(root,destination,undefined,true);
 }
 
-function writeTransfer(root:string,destination:string,expectedHash?:string,privateCopy=false):TransferSummary {
+function writeTransfer(root:string,destination:string,expectedHash?:string,privateCopy=false,settled=false):TransferSummary {
   const file=guardScopePath(destination);
   const previous=stat(file)?readContainer(file):undefined;
+  if(settled && previous) fail('SYNC_CHANGED','outgoing file already exists');
   if(privateCopy) expectedHash=previous?.hash;
   else checkGeneration(previous?.hash,expectedHash);
   const prior=new Map(previous?.entries.filter(e=>e.kind==='db').map(e=>[e.scope,e]));
@@ -216,7 +217,9 @@ function writeTransfer(root:string,destination:string,expectedHash?:string,priva
   const staging=mkdtempSync(join(tmpdir(),'huimem-transfer-'));
   try {
     for(const target of discoverTargets(root)) {
-      const image=snapshotImage(target.dbPath,target.label);
+      if(settled) offline(target.dbPath);
+      const image=settled?readFileSync(target.dbPath):snapshotImage(target.dbPath,target.label);
+      if(settled) offline(target.dbPath);
       const counts=validateStaged(staging,image),sha256=digest(image);
       const old=prior.get(target.scope);
       if(previous && old && old.sha256!==sha256) {
@@ -307,6 +310,44 @@ function prepareOffline(path:string) {
   offline(path);
 }
 
+// Offline device sync compares payloads, not the clock or container metadata.
+// The acknowledged generation covers every page and every session store.
+function payload(entries:Entry[]){
+  return digest(Buffer.from(JSON.stringify(entries.map(e=>[e.scope,e.kind,e.name,e.sha256]))));
+}
+function settledEntries(root:string){
+  const entries:Entry[]=[],chunk=Buffer.allocUnsafe(256*1024);
+  for(const {dbPath,scope,base} of discoverTargets(root)){
+    const st=stat(dbPath)!;
+    if(st.nlink!==1 || st.size>MAX_DB) fail('TRANSFER_SOURCE','not a private database within limits');
+    prepareOffline(dbPath);
+    const hash=createHash('sha256'),fd=openSync(dbPath,'r');
+    try {
+      for(let n;(n=readSync(fd,chunk))>0;) hash.update(chunk.subarray(0,n));
+    } finally {closeSync(fd);}
+    offline(dbPath);
+    entries.push({kind:'db',name:'state.sqlite',scope,bytes:st.size,sha256:hash.digest('hex')});
+    for(const {name,bytes} of discoverWiki(base))
+      entries.push({kind:'wiki',name,scope,bytes:bytes.length,sha256:digest(bytes)});
+  }
+  return entries;
+}
+export const generation=(root:string)=>payload(settledEntries(root));
+export function snapshot(root:string,file:string,expected:string){
+  if(isWithinScope(file,root)) fail('SYNC_PROFILE','private staging required');
+  if(generation(root)!==expected) fail('SYNC_CHANGED','outgoing memory changed');
+  writeTransfer(root,file,undefined,true,true);
+  if(payload(readContainer(file).entries)!==expected) fail('SYNC_CHANGED','outgoing snapshot changed');
+}
+type DeviceCheck={local:string;incoming:string};
+export function receiveSnapshot(root:string,file:string,local:string,incoming:string,backupRoot:string){
+  if(isWithinScope(file,root) || isWithinScope(backupRoot,root)) fail('SYNC_PROFILE','private staging required');
+  const plan=planImport(root,fileHash(file,MAX_FILE)??'',file,false,{local,incoming});
+  if(generation(root)!==local) fail('SYNC_CHANGED','local memory changed during comparison');
+  plan.apply({backupRoot});
+  if(generation(root)!==incoming) fail('SYNC_CHANGED','memory changed during installation');
+}
+
 type Staged=ReturnType<typeof validateStaged>;
 type TargetFile={path:string;original?:string;db?:boolean;content?:Uint8Array};
 type Merge=ReturnType<typeof reconcileDatabase>;
@@ -366,13 +407,20 @@ export function importTransfer(root:string,expectedHash:string) {
 export function prepareImport(root:string,expectedHash:string,source=resolve(root,TRANSFER_PATH)) {
   return planImport(root,expectedHash,source,true);
 }
-function planImport(root:string,expectedHash:string,source:string,allowMerge:boolean) {
+function planImport(root:string,expectedHash:string,source:string,allowMerge:boolean,device?:DeviceCheck) {
   if(typeof expectedHash!=='string' || !/^[0-9a-f]{64}$/.test(expectedHash))
     fail('TRANSFER_INPUT','pass the 64-character hash returned by the transfer preview');
   const base=resolve(root),file=guardScopePath(source),container=readContainer(file);
   if(container.hash!==expectedHash) fail('TRANSFER_CHANGED','the transfer file changed after the preview; inspect again');
   if(!stat(guardScopePath(join(base,'.memory/MEMORY.md')))?.isFile())
     fail('TRANSFER_TARGET','missing project .memory/MEMORY.md; choose a huimem project destination');
+  if(device){
+    const current=settledEntries(root);
+    if(payload(current)!==device.local || payload(container.entries)!==device.incoming)
+      fail('SYNC_CHANGED','memory changed after the handshake');
+    const offered=new Set(container.entries.map(entry=>entryPath(base,entry)));
+    if(current.some(entry=>!offered.has(entryPath(base,entry)))) fail('SYNC_CONFLICT','deletions do not propagate');
+  }
   const plan:TargetFile[]=[];
   let merge:Merge|undefined;
   const staging=mkdtempSync(join(tmpdir(),'huimem-transfer-'));
@@ -384,6 +432,7 @@ function planImport(root:string,expectedHash:string,source:string,allowMerge:boo
       if(entry.kind==='wiki') {
         if(!local) plan.push({path,content:blob});
         else if(local.size===entry.bytes && digest(readFileSync(path))===entry.sha256) plan.push({path,original:entry.sha256});
+        else if(device) plan.push({path,original:fileHash(path,MAX_WIKI),content:blob});
         else
           fail('TRANSFER_DIVERGED',`${entry.scope}: Wiki page ${entry.name} differs locally; reconcile both copies first`);
         continue;

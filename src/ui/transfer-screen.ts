@@ -6,6 +6,8 @@ import { readSettings } from '../memory/settings';
 import { protectRuntime } from '../memory/starter';
 import { exportTransfer, inspectTransfer, prepareImport, TRANSFER_PATH } from '../memory/transfer';
 import { autoPreparation, prepareForGit, recoveryPath, setPreparation } from '../memory/transfer-safety';
+import { pairFor } from '../sync/profile';
+import { peerScreen, syncSummary } from './peer-screen';
 import type { UiLanguage } from './language';
 import { sessionScreen, transferAudit } from './session-screen';
 
@@ -38,6 +40,15 @@ export async function transferScreen(ctx:any,language:UiLanguage,busy:()=>boolea
     const canAuto=!!approved || local && hook.state!=='unavailable' && !hook.tracked;
     const auto=approved?t('Disable automatic preparation','Отключить автоподготовку снимка'):t('Enable automatic preparation','Включить автоподготовку снимка');
     const sessions=t('Check sessions and attachments','Проверить сессии и вложения');
+    const devices=t('Device sync via SSH','Синхронизация по SSH');
+    let deviceStatus=t('Optional scheduled exchange outside Git. Requires a trusted device.','Обмен по расписанию вне Git. Только с доверенным устройством.');
+    if(local) try {
+      const pair=pairFor(root,profile);
+      if(pair) deviceStatus=syncSummary(pair,language);
+    } catch {
+      // The manual recovery menu must still work after a checkout was replaced.
+      deviceStatus=t('Check the local device pairing.','Проверьте привязку этой рабочей копии.');
+    }
     const toggle=hook.state==='legacy'?t('Update push confirmation for sessions','Обновить подтверждение push для сессий'):
       guardOn?t('Disable push confirmation','Отключить подтверждение push'):t('Ask before each push','Спрашивать перед каждым push');
     const warning=hook.tracked ? t(' · Warning: Git tracks the live database!',' · Внимание: рабочая база уже в Git!') : '';
@@ -50,6 +61,7 @@ export async function transferScreen(ctx:any,language:UiLanguage,busy:()=>boolea
         'Проверить последнюю страховочную копию в профиле OMP перед восстановлением.')}]:[]),
       ...(local?[{label:sessions,description:t('Check this project locally. Optionally transfer a closed OMP session with its files.',
         'Местная проверка проекта. Можно отдельно перенести закрытую сессию OMP с файлами.')}]:[]),
+      ...(local && !hook.tracked?[{label:devices,description:deviceStatus}]:[]),
       ...(canAuto?[{label:auto,description:approved?t('Keep the prepared snapshot. Stop updating it on this device.',
         'Сохранить текущий снимок, но больше не обновлять его на этом устройстве.'):t('On this device: on exit and before the first push in OMP. No staging, commit or push.',
         'На этом устройстве при выходе и перед первым push из OMP. Без добавления в Git, коммита и отправки.')}]:[]),
@@ -59,6 +71,7 @@ export async function transferScreen(ctx:any,language:UiLanguage,busy:()=>boolea
     ],language.menu());
     if(!ready()) return;
     if(local && pick===sessions) return await sessionScreen(ctx,language,agentDir,ready);
+    if(local && pick===devices) return await peerScreen(ctx,language,profile,ready);
     if(installable && pick===toggle) {
       const message=guardOn?t('Remove only huimem confirmation. Keep Git LFS.', 'Убрать только подтверждение huimem. Git LFS сохранится.'):
         t('Every push from this checkout will require a terminal and a positive answer. Unattended pushes will stop. The Git LFS hook is preserved.',

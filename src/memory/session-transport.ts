@@ -26,7 +26,7 @@ function current(ctx:Transport,id:string) {
 // Only the installed OMP handles its journal, tar format, blobs and leases.
 // Never search the checkout for executables or run a command through a shell.
 const execute=promisify(execFile);
-async function omp(agentDir:string,args:string[]) {
+export async function omp(agentDir:string,args:string[]) {
   const exe=/^omp(\.exe)?$/i.test(basename(process.execPath))?process.execPath:Bun.which('omp',{cwd:agentDir});
   if(!exe || !isAbsolute(exe) || !/^omp(\.exe)?$/i.test(basename(exe))) throw new Error('SESSION_UNAVAILABLE');
   const env:NodeJS.ProcessEnv={...process.env,PI_CODING_AGENT_DIR:guardScopePath(agentDir)};
@@ -59,7 +59,7 @@ async function digest(file:string) {
 
 // Native unpack normally replaces a local prefix or creates a fork. huimem
 // accepts neither: check every bucket, not only the current project name.
-function requireAbsent(ctx:Transport,id:string) {
+export function requireAbsent(ctx:Pick<Transport,'agentDir'|'sessionDir'>,id:string) {
   const base=guardScopePath(join(ctx.agentDir,'sessions')),dirs=new Set([guardScopePath(ctx.sessionDir)]);
   if(stat(base)) for(const entry of readdirSync(base,{withFileTypes:true})) {
     if(entry.isSymbolicLink()) throw new Error('SCOPE_PATH');
