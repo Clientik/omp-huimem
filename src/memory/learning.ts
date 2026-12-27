@@ -89,8 +89,8 @@ function sourceSpan(text:string,offset:number,used:number,through=Infinity) {
   if(splits(text,endOffset)) endOffset--;
   return {contextAt,endOffset,overlap};
 }
-function packet(store:MemoryStore,through?:{position:number;offset:number}) {
-  const state=readState(store), before=state.cursor;
+function packet(store:MemoryStore,through?:{position:number;offset:number},state=readState(store)) {
+  const before=state.cursor;
   anchor(store,before,true);
   const sources:LearningSource[]=[];
   let characters=0, after=before;
@@ -246,6 +246,37 @@ function parseReceipt(value:string,id:string) {
   try {receipt=JSON.parse(value);} catch {return fail('LEARN_STATE','review receipt is damaged; preserve it for inspection');}
   if(!isReceipt(receipt) || receipt.id!==id) return fail('LEARN_STATE','review receipt is invalid; preserve it for inspection');
   return receipt;
+}
+
+// For offline transfer only. Replay the original boundaries, not today's
+// entire backlog. Packet IDs include the checkout path; equal IDs are neither
+// required nor sufficient to prove that two receipts cover the same bytes.
+export function verifiedReviews(store:MemoryStore) {
+  const state=readState(store);
+  const keys=store.db.query<{key:string},[string]>('SELECT key FROM meta WHERE key GLOB ?').all(RECEIPT_PREFIX+'*')
+    .map(({key})=>{
+      const id=key.slice(RECEIPT_PREFIX.length);
+      return {id,...boundary(id)};
+    }).sort((a,b)=>a.position-b.position || a.offset-b.offset);
+  if(keys.length!==state.reviewedBatches || (keys.at(-1)?.id??null)!==state.lastPacket)
+    fail('LEARN_STATE','receipt count or last receipt disagrees with the learning cursor');
+  const cursor:State={schema:1,cursor:null,lastPacket:null,reviewedBatches:0};
+  const version=store.db.query('SELECT 1 FROM versions WHERE id=? AND version=?');
+  const reviews=keys.map(key=>{
+    const raw=store.db.query<{value:string},[string]>('SELECT value FROM meta WHERE key=?').get(RECEIPT_PREFIX+key.id)!.value;
+    const {sources,outcome,summary,records,inputHash}=parseReceipt(raw,key.id);
+    const {view,after}=packet(store,key,cursor);
+    const span=JSON.stringify(sources);
+    if(!after || after.position!==key.position || after.offset!==key.offset || !sources.length ||
+      span!==JSON.stringify(view.sources.map(({text,contextBefore,...ref})=>ref)) ||
+      hash(JSON.stringify({outcome,summary,records}))!==inputHash || records.some(ref=>!version.get(ref.id,ref.version)))
+      fail('LEARN_STATE','reviewed sources, result or pinned versions disagree with the original receipt');
+    cursor.cursor=after;
+    return {...key,span:hash(span),receipt:hash(raw)};
+  });
+  if(JSON.stringify(cursor.cursor)!==JSON.stringify(state.cursor))
+    fail('LEARN_STATE','inconsistent end of the reviewed source prefix');
+  return reviews;
 }
 
 export function learningReport(store:MemoryStore) {

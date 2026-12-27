@@ -1,17 +1,16 @@
 import { Database } from 'bun:sqlite';
 import { createHash, randomUUID } from 'node:crypto';
-import { closeSync, existsSync, fsyncSync, linkSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, renameSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
+import { closeSync, copyFileSync, existsSync, fsyncSync, linkSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, renameSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, relative, resolve } from 'node:path';
+import { RECORDS_PATH, stageProjection, syncProjection } from './projection';
+import { reconcileDatabase } from './reconcile';
 import { validateBackup } from './restore';
-import { guardScopePath } from './scopes';
+import { guardScopePath, isWithinScope, privateScopeDirectory } from './scopes';
 import { PLUGIN_VERSION } from './version';
 
-// One explicit, Git-portable snapshot of every huimem SQLite database in the
-// project: the primary store plus each native-session scope store. The file is
-// a container of raw page images, so rowids, IDs and the learning cursor keep
-// their exact values; nothing is rebuilt or vacuumed. Only the UI asks the
-// human, and only then is the file read or written.
+// Both private recovery and Git snapshots use the same validated page images.
+// Only an explicit comparison may reconcile two histories on isolated copies.
 export const TRANSFER_PATH = '.memory/transfer.huimem';
 
 export type TransferSummary = {exists:boolean; hash?:string; bytes:number; sessions:number; episodes:number; records:number};
@@ -108,13 +107,17 @@ function snapshotImage(path:string,label:string) {
     const st=stat(path+suffix);
     if(st && (!st.isFile() || st.nlink!==1)) fail('TRANSFER_SOURCE',`${label} contains a linked or non-regular file`);
   }
+  const idle=!hasJournal(path);
   const db=new Database(path,{readonly:true,strict:true});
   try {
     db.exec('BEGIN');
     const size=db.query<{bytes:number},[]>('SELECT page_count * page_size AS bytes FROM pragma_page_count, pragma_page_size').get()!.bytes;
     if(size>MAX_DB) fail('TRANSFER_LIMIT',`${label} exceeds the ${MAX_DB/1024/1024} MiB database limit`);
     return db.serialize();
-  } finally {db.close();}
+  } finally {
+    db.close();
+    if(idle) closeEmptyWal(path);
+  }
 }
 
 // ---------- discovery ----------
@@ -154,15 +157,15 @@ function validateStaged(staging:string,image:Uint8Array) {
   const path=join(base,'.memory','runtime','state.sqlite');
   mkdirSync(dirname(path),{recursive:true,mode:0o700});
   writeFileSync(path,image,{flag:'wx',mode:0o600});
-  return {path,...validateBackup(base)};
+  return {base,path,...validateBackup(base)};
 }
 
 // ---------- public API ----------
 
 // Preview for the UI: container structure, checksums and full huimem validation
 // of every database, or zeros when the project has no transfer file yet.
-export function inspectTransfer(root:string):TransferSummary {
-  const file=guardScopePath(resolve(root,TRANSFER_PATH)), st=stat(file);
+export function inspectTransfer(root:string,source=resolve(root,TRANSFER_PATH)):TransferSummary {
+  const file=guardScopePath(source), st=stat(file);
   if(!st) return {exists:false,bytes:0,sessions:0,episodes:0,records:0};
   const container=readContainer(file);
   let sessions=0, episodes=0, records=0;
@@ -188,9 +191,20 @@ function checkGeneration(hash:string|undefined, expectedHash:string|undefined):v
 // written atomically. expectedHash is the hash from the preview of the existing
 // snapshot; without a snapshot it must stay undefined.
 export function exportTransfer(root:string, expectedHash?:string):TransferSummary {
-  const file=guardScopePath(resolve(root,TRANSFER_PATH));
+  return writeTransfer(root,resolve(root,TRANSFER_PATH),expectedHash);
+}
+
+// Only the profile-owned backup may follow the current file generation without
+// a preview. Still require every saved history to be an exact prefix.
+export function saveRecovery(root:string,destination:string):TransferSummary {
+  return writeTransfer(root,destination,undefined,true);
+}
+
+function writeTransfer(root:string,destination:string,expectedHash?:string,privateCopy=false):TransferSummary {
+  const file=guardScopePath(destination);
   const previous=stat(file)?readContainer(file):undefined;
-  checkGeneration(previous?.hash,expectedHash);
+  if(privateCopy) expectedHash=previous?.hash;
+  else checkGeneration(previous?.hash,expectedHash);
   const prior=new Map(previous?.entries.filter(e=>e.kind==='db').map(e=>[e.scope,e]));
   const entries:Entry[]=[], blobs:Uint8Array[]=[];
   let sessions=0, episodes=0, records=0, bytes=0;
@@ -219,10 +233,14 @@ export function exportTransfer(root:string, expectedHash?:string):TransferSummar
     }
   } finally {rmSync(staging,{recursive:true,force:true});}
   if(prior.size) fail('TRANSFER_DIVERGED','the previous snapshot contains session history missing from this checkout; import it first');
+  if(previous && previous.entries.length===entries.length && entries.every((e,i)=>{
+    const old=previous.entries[i];
+    return e.scope===old.scope && e.name===old.name && e.sha256===old.sha256;
+  })) return {exists:true,hash:previous.hash,bytes:previous.buffer.length,sessions,episodes,records};
   const header=containerHeader(entries);
   bytes+=header.length;
   if(bytes>MAX_FILE) fail('TRANSFER_LIMIT','snapshot exceeds 512 MiB');
-  const temporary=join(root,'.memory','runtime',`.transfer-${randomUUID()}.tmp`);
+  const temporary=join(privateCopy?dirname(file):join(root,'.memory','runtime'),`.transfer-${randomUUID()}.tmp`);
   const hash=createHash('sha256');
   try {
     const fd=openSync(temporary,'wx',0o600);
@@ -276,28 +294,87 @@ function offline(path:string) {
 // A read-only SQLite connection (e.g. export) may leave an empty WAL behind.
 // Only SQLite may clean it up, on the last writable close. Never recover a
 // non-empty WAL here or open an orphan, journal, or linked sidecar for writing.
-function prepareOffline(path:string) {
+function closeEmptyWal(path:string) {
   const wal=stat(path+'-wal'),shm=stat(path+'-shm');
   if(wal?.isFile() && wal.size===0 && wal.nlink===1 && !stat(path+'-journal')
     && (!shm || (shm.isFile() && shm.nlink===1))) {
     const db=new Database(path,{readwrite:true,strict:true});
     try {db.exec('SELECT 1 FROM sqlite_schema LIMIT 1');} finally {db.close();}
   }
+}
+function prepareOffline(path:string) {
+  closeEmptyWal(path);
   offline(path);
 }
 
-// Confirmed install of a trusted offline copy. Every incoming database is fully
-// validated first; then each local database must be safely extended by it. Only
-// the databases and Wiki pages the file carries are replaced, behind a private
-// rollback backup. Documents, settings and the search index are never touched.
-export function importTransfer(root:string, expectedHash:string):{backup?:string} {
+type Staged=ReturnType<typeof validateStaged>;
+type TargetFile={path:string;original?:string;db?:boolean;content?:Uint8Array};
+type Merge=ReturnType<typeof reconcileDatabase>;
+
+function registry(path:string) {
+  const db=new Database(path,{readonly:true,strict:true});
+  try {
+    if(db.query("SELECT 1 FROM sqlite_schema WHERE name='projection'").get())
+      return db.query<{body:string;last_hash:string|null},[]>('SELECT body,last_hash FROM projection WHERE id=1').get();
+  } finally {db.close();}
+}
+
+function finishMerge(incoming:Staged) {
+  const db=new Database(incoming.path,{readwrite:true,strict:true});
+  try {
+    stageProjection(db);
+    if(!['synced','empty'].includes(syncProjection(db,incoming.base).state))
+      fail('TRANSFER_CONFLICT','could not rebuild RECORDS.md');
+    if(db.query<{integrity_check:string},[]>('PRAGMA integrity_check').get()?.integrity_check!=='ok' ||
+      db.query('PRAGMA foreign_key_check').get()) fail('DATABASE_INTEGRITY','failed integrity checks after merge');
+    db.exec('PRAGMA wal_checkpoint(TRUNCATE)');
+  } finally {db.close();}
+  validateBackup(incoming.base);
+  if(stat(incoming.path+'-wal')?.size) fail('TRANSFER_BUSY','uncheckpointed changes after merge');
+  if(stat(incoming.path)!.size>MAX_DB) fail('TRANSFER_LIMIT','merged database exceeds 256 MiB');
+  return readFileSync(incoming.path);
+}
+
+function fileHash(path:string,limit=MAX_DB) {
+  const st=stat(guardScopePath(path));
+  if(!st) return;
+  if(!st.isFile() || st.nlink!==1) fail('TRANSFER_TARGET','expected an ordinary, private file');
+  if(st.size>limit) fail('TRANSFER_LIMIT','file exceeds the transfer limit');
+  return digest(readFileSync(path));
+}
+
+// Never trust a generated header as proof of ownership. A checkout can carry
+// either side's published view, but a third, edited document must survive.
+function planRegistry(plan:TargetFile[],base:string,incoming:Staged,local?:Staged,oldBody?:string) {
+  const view=registry(incoming.path);
+  if(!view) return;
+  const path=join(base,RECORDS_PATH),original=fileHash(path),content=Buffer.from(view.body);
+  if(original===digest(content)) {plan.push({path,original});return;}
+  if(original) {
+    const prior=local && registry(local.path);
+    const known=[prior?.last_hash,prior?.body && digest(Buffer.from(prior.body)),oldBody && digest(Buffer.from(oldBody))];
+    if(!known.includes(original)) fail('TRANSFER_CONFLICT','RECORDS.md contains other edits; preserve it and compare both copies');
+  }
+  plan.push({path,original,content});
+}
+
+// Programmatic import is strictly fast-forward. Only the operator's menu may
+// request a merge preview and explicitly approve the exact result it shows.
+export function importTransfer(root:string,expectedHash:string) {
+  return planImport(root,expectedHash,resolve(root,TRANSFER_PATH),false).apply();
+}
+export function prepareImport(root:string,expectedHash:string,source=resolve(root,TRANSFER_PATH)) {
+  return planImport(root,expectedHash,source,true);
+}
+function planImport(root:string,expectedHash:string,source:string,allowMerge:boolean) {
   if(typeof expectedHash!=='string' || !/^[0-9a-f]{64}$/.test(expectedHash))
     fail('TRANSFER_INPUT','pass the 64-character hash returned by the transfer preview');
-  const base=resolve(root), container=readContainer(guardScopePath(resolve(root,TRANSFER_PATH)));
+  const base=resolve(root),file=guardScopePath(source),container=readContainer(file);
   if(container.hash!==expectedHash) fail('TRANSFER_CHANGED','the transfer file changed after the preview; inspect again');
   if(!stat(guardScopePath(join(base,'.memory/MEMORY.md')))?.isFile())
     fail('TRANSFER_TARGET','missing project .memory/MEMORY.md; choose a huimem project destination');
-  const plan:{entry:ReadEntry;path:string;original?:string}[]=[];
+  const plan:TargetFile[]=[];
+  let merge:Merge|undefined;
   const staging=mkdtempSync(join(tmpdir(),'huimem-transfer-'));
   try {
     for(const entry of container.entries) {
@@ -305,56 +382,122 @@ export function importTransfer(root:string, expectedHash:string):{backup?:string
       const local=stat(path);
       if(local && (!local.isFile() || local.nlink!==1)) fail('TRANSFER_TARGET','the destination is not an ordinary, private file');
       if(entry.kind==='wiki') {
-        if(!local) plan.push({entry,path});
-        else if(local.size!==entry.bytes || digest(readFileSync(path))!==entry.sha256)
+        if(!local) plan.push({path,content:blob});
+        else if(local.size===entry.bytes && digest(readFileSync(path))===entry.sha256) plan.push({path,original:entry.sha256});
+        else
           fail('TRANSFER_DIVERGED',`${entry.scope}: Wiki page ${entry.name} differs locally; reconcile both copies first`);
         continue;
       }
       const incoming=validateStaged(staging,blob);
-      if(!local) {offline(path);plan.push({entry,path});continue;}
+      if(!local) {
+        offline(path);
+        plan.push({path,db:true,content:blob});
+        planRegistry(plan,scopeRoot(base,entry.scope),incoming);
+        continue;
+      }
       prepareOffline(path);
       if(local.size>MAX_DB) fail('TRANSFER_LIMIT','local database exceeds 256 MiB');
       const original=readFileSync(path),hash=digest(original);
-      if(hash===entry.sha256) continue;
-      requireExtension(validateStaged(staging,original).path,incoming.path,entry.scope);
-      plan.push({entry,path,original:hash});
+      if(hash===entry.sha256) {
+        plan.push({path,db:true,original:hash});
+        planRegistry(plan,scopeRoot(base,entry.scope),incoming);
+        continue;
+      }
+      const current=validateStaged(staging,original);
+      let content:Uint8Array=blob,oldBody:string|undefined;
+      try { requireExtension(current.path,incoming.path,entry.scope); }
+      catch(error) {
+        if(!allowMerge || !(error instanceof Error && error.message.startsWith('TRANSFER_DIVERGED:'))) throw error;
+        // A backup may simply be older. Never roll back the working database.
+        try {
+          requireExtension(incoming.path,current.path,entry.scope);
+          plan.push({path,db:true,original:hash});
+          planRegistry(plan,scopeRoot(base,entry.scope),current,current,registry(incoming.path)?.body);
+          continue;
+        } catch(reverse) {
+          if(!(reverse instanceof Error && reverse.message.startsWith('TRANSFER_DIVERGED:'))) throw reverse;
+        }
+        oldBody=registry(incoming.path)?.body;
+        const joined=reconcileDatabase(current,incoming,entry.scope);
+        merge??={localOnly:0,incomingOnly:0,versions:0,alternatives:[]};
+        merge.localOnly+=joined.localOnly;merge.incomingOnly+=joined.incomingOnly;merge.versions+=joined.versions;
+        merge.alternatives.push(...joined.alternatives.map(id=>`${entry.scope}: ${id}`));
+        content=finishMerge(incoming);
+      }
+      plan.push({path,db:true,original:hash,content});
+      planRegistry(plan,scopeRoot(base,entry.scope),incoming,current,oldBody);
     }
   } finally {rmSync(staging,{recursive:true,force:true});}
-  if(!plan.length) return {};
+  const changes=plan.filter(item=>item.content!==undefined);
+  const needsChoice=!!merge?.alternatives.length;
+  return {merge,changed:changes.length>0,apply(options?:{acceptAlternatives?:boolean;backupRoot?:string}):{backup?:string} {
+    if(needsChoice && options?.acceptAlternatives!==true) fail('TRANSFER_CONFIRM','review alternative versions before installing');
+    checkGeneration(fileHash(file,MAX_FILE),expectedHash);
+    for(const item of plan) checkTarget(item);
+    if(!changes.length) return {};
+    return installFiles(base,changes,merge?container.buffer:undefined,options?.backupRoot);
+  }};
+}
+
+function checkTarget(item:TargetFile) {
+  if(item.db) offline(item.path);
+  if(fileHash(item.path)!==item.original) fail('TRANSFER_CHANGED','a local file changed; review it again');
+}
+
+function installFiles(base:string,plan:TargetFile[],incoming?:Buffer,backupRoot?:string):{backup?:string} {
   const runtime=guardScopePath(join(base,'.memory','runtime'));
   mkdirSync(runtime,{recursive:true,mode:0o700});
+  let backup:string|undefined;
+  if(plan.some(item=>item.original)) {
+    if(backupRoot && isWithinScope(backupRoot,base)) fail('TRANSFER_PROFILE','use an OMP profile outside the project');
+    backup=mkdtempSync(join(backupRoot?privateScopeDirectory(backupRoot):runtime,'transfer-'));
+  }
   const work=mkdtempSync(join(runtime,'import-'));
-  const backup=plan.some(item=>item.original)?mkdtempSync(join(runtime,'transfer-')):undefined;
-  const installed:{path:string;previous?:string}[]=[];
+  const installed:{item:TargetFile;previous?:string}[]=[];
   try {
-    // Validate the whole plan before publishing. Replace only a byte-identical
-    // predecessor, or use an exclusive link if no file existed at preview time.
-    for(const [index,item] of plan.entries()) {
-      const {entry,path,original}=item;
-      const temp=join(work,String(index));
-      const fd=openSync(temp,'wx',0o600);
-      try {writeFileSync(fd,blobOf(container,entry)); fsyncSync(fd);} finally {closeSync(fd);}
+    // Finish writing and flushing all rollback material before the first swap.
+    if(backup && incoming) writeFileSync(join(backup,'incoming.huimem'),incoming,{flag:'wx',mode:0o600,flush:true});
+    for(const [index,{path,original,content}] of plan.entries()) {
+      writeFileSync(join(work,String(index)),content!,{flag:'wx',mode:0o600,flush:true});
       mkdirSync(dirname(guardScopePath(path)),{recursive:true,mode:0o700});
-      if(entry.kind==='db') offline(path);
       if(original && backup) {
         const previous=join(backup,relative(base,path));
         mkdirSync(dirname(previous),{recursive:true,mode:0o700});
         const old=readFileSync(path);
         if(digest(old)!==original) fail('TRANSFER_CHANGED','the local database changed; review it again');
         writeFileSync(previous,old,{flag:'wx',mode:0o600,flush:true});
-        offline(path);
+      }
+    }
+    for(const [index,item] of plan.entries()) {
+      const {path,original}=item,temp=join(work,String(index));
+      checkTarget(item);
+      if(original && backup) {
+        const previous=join(backup,relative(base,path));
         renameSync(temp,path);
-        installed.push({path,previous});
+        installed.push({item,previous});
       } else {
         linkSync(temp,path);
-        installed.push({path});
+        installed.push({item});
+        unlinkSync(temp);
       }
+    }
+    for(const item of plan) {
+      if(item.db) offline(item.path);
+      if(fileHash(item.path)!==digest(item.content!)) fail('TRANSFER_CHANGED','installed bytes differ from the checked copy');
     }
     return backup?{backup}:{};
   } catch(error) {
-    for(const done of installed.reverse()) {
-      if(done.previous) renameSync(done.previous,done.path);
-      else unlinkSync(done.path);
+    // Never roll a concurrent writer back over its own newer bytes.
+    for(const {item,previous} of installed.reverse()) {
+      if((item.db && hasJournal(item.path)) || fileHash(item.path)!==digest(item.content!))
+        fail('TRANSFER_CHANGED',`another writer intervened during installation; preserve the checkout${backup?' and '+backup:''}`);
+      if(previous) {
+        // The profile can be on another volume. Restore by local rename and
+        // retain the verified backup even if a later rollback step fails.
+        const temp=join(work,'rollback');
+        copyFileSync(previous,temp);
+        renameSync(temp,item.path);
+      } else unlinkSync(item.path);
     }
     throw error;
   } finally {rmSync(work,{recursive:true,force:true});}

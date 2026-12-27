@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { MemoryStore } from '../src/memory/core';
 import { learningComplete, learningNext, learningRead, learningReport, learningStatus } from '../src/memory/learning';
 import { sessionRoot } from '../src/memory/scopes';
-import { exportTransfer, importTransfer, inspectTransfer, TRANSFER_PATH } from '../src/memory/transfer';
+import { exportTransfer, importTransfer, inspectTransfer, prepareImport, TRANSFER_PATH } from '../src/memory/transfer';
 
 function project(fn:(root:string)=>void) {
   const root=mkProject();
@@ -27,7 +27,7 @@ function seed(s:MemoryStore,count=10) {
 }
 function commitOne(s:MemoryStore,id:string,text:string) {
   const episode=s.capture('seed','user',text);
-  s.commit('transfer',[{id,kind:'fact',status:'active',text,expectedVersion:0,source:{episode,quote:text},dependsOn:[]}],'Transfer source');
+  s.commit('transfer-'+id,[{id,kind:'fact',status:'active',text,expectedVersion:0,source:{episode,quote:text},dependsOn:[]}],'Transfer source');
 }
 function rewriteScope(root:string, from:string, to:string) {
   const path=transferFile(root), buffer=readFileSync(path);
@@ -243,4 +243,100 @@ test('export refuses a project without a database and an incomplete session scop
   const s=new MemoryStore(root); seed(s,2); s.close();
   mkdirSync(join(root,'.memory','runtime','scopes','f'.repeat(64)),{recursive:true});
   expect(()=>exportTransfer(root)).toThrow('TRANSFER_SOURCE');
+}));
+
+test('a preview joins independent tails, keeps both inputs and republishes only a known registry',()=>project(origin=>{
+  let s=new MemoryStore(origin);const ids=seed(s,3);s.close();
+  const first=exportTransfer(origin);
+  project(root=>{
+    copyFileSync(transferFile(origin),transferFile(root));importTransfer(root,first.hash!);
+    s=new MemoryStore(root);commitOne(s,'local-policy','Do not log addresses.');s.close();
+    s=new MemoryStore(origin);commitOne(s,'remote-policy','Retain audit IDs.');s.close();
+    const incoming=exportTransfer(origin,first.hash);
+    copyFileSync(transferFile(origin),transferFile(root));
+    const file=join(root,'.memory/runtime/state.sqlite'),before=readFileSync(file);
+    const review=prepareImport(root,incoming.hash!);
+    expect(review.merge).toMatchObject({localOnly:1,incomingOnly:1,versions:1});
+    expect(readFileSync(file).equals(before)).toBe(true);
+    const {backup}=review.apply();
+    expect(readFileSync(join(backup!,'.memory/runtime/state.sqlite')).equals(before)).toBe(true);
+    expect(readFileSync(join(backup!,'incoming.huimem')).equals(readFileSync(transferFile(root)))).toBe(true);
+    const view=readFileSync(join(root,'.memory/RECORDS.md'),'utf8');
+    expect(view).toContain('local-policy');expect(view).toContain('remote-policy');
+    const restored=new MemoryStore(root);
+    try {
+      expect(restored.current('local-policy')?.source.quote).toBe('Do not log addresses.');
+      expect(restored.current('remote-policy')?.source.quote).toBe('Retain audit IDs.');
+      expect(restored.episode(ids[0])?.text).toBe('Original message 0');
+      expect(learningReport(restored).reviewedBatches).toBe(1);
+      expect(learningNext(restored).sources.map(x=>x.text)).toEqual(['Retain audit IDs.','Do not log addresses.']);
+    } finally {restored.close();}
+    expect(exportTransfer(root,incoming.hash).episodes).toBe(5);
+  });
+}));
+
+test('a changed checkout or incoming file invalidates confirmation, including a manual RECORDS edit',()=>project(source=>{
+  const s=new MemoryStore(source);commitOne(s,'policy','Signed only.');s.close();
+  const first=exportTransfer(source);
+  project(root=>{
+    copyFileSync(transferFile(source),transferFile(root));importTransfer(root,first.hash!);
+    const extra=new MemoryStore(source);commitOne(extra,'new','No exceptions.');extra.close();
+    const second=exportTransfer(source,first.hash);
+    copyFileSync(transferFile(source),transferFile(root));
+    let preview=prepareImport(root,second.hash!);
+    const later=new MemoryStore(root);later.capture('other','user','Concurrent work.');later.close();
+    const db=join(root,'.memory/runtime/state.sqlite'),before=readFileSync(db);
+    expect(()=>preview.apply()).toThrow('TRANSFER_CHANGED');
+    preview=prepareImport(root,second.hash!);
+    writeFileSync(transferFile(root),'changed');
+    expect(()=>preview.apply()).toThrow('TRANSFER_CHANGED');
+    copyFileSync(transferFile(source),transferFile(root));
+    const records=join(root,'.memory/RECORDS.md');
+    writeFileSync(records,'Handwritten notes.');
+    expect(()=>prepareImport(root,second.hash!)).toThrow('TRANSFER_CONFLICT');
+    expect(readFileSync(records,'utf8')).toBe('Handwritten notes.');
+    expect(readFileSync(db).equals(before)).toBe(true);
+  });
+}));
+
+test('a stale snapshot cannot roll back newer local work or replace a competing Wiki page',()=>project(root=>{
+  let s=new MemoryStore(root);seed(s,2);s.close();
+  const wiki=join(root,'.memory/wiki');
+  mkdirSync(wiki);
+  const page=join(wiki,'setup.md');
+  writeFileSync(page,'First instructions.');
+  const old=exportTransfer(root);
+  s=new MemoryStore(root);commitOne(s,'newer','Newer instructions.');s.close();
+  const db=join(root,'.memory/runtime/state.sqlite'),before=readFileSync(db);
+  expect(prepareImport(root,old.hash!).changed).toBe(false);
+  writeFileSync(page,'Different instructions.');
+  expect(()=>prepareImport(root,old.hash!)).toThrow('TRANSFER_DIVERGED');
+  expect(readFileSync(page,'utf8')).toBe('Different instructions.');
+  expect(readFileSync(db).equals(before)).toBe(true);
+}));
+
+test('different wording on one accepted source requires a second choice and keeps the original database',()=>project(a=>{
+  let s=new MemoryStore(a);
+  const quote='Use a signed build.',episode=s.capture('shared','user',quote);
+  s.close();
+  const initial=exportTransfer(a);
+  project(b=>{
+    copyFileSync(transferFile(a),transferFile(b));importTransfer(b,initial.hash!);
+    for(const [root,text] of [[a,'Sign builds.'],[b,'Builds must be signed.']]) {
+      s=new MemoryStore(root);
+      s.commit('wording-'+text,[{id:'signing',kind:'decision',status:'accepted',rationale:quote,source:{episode,quote},text,expectedVersion:0}],'Signing');
+      s.close();
+    }
+    const snapshot=exportTransfer(a,initial.hash);
+    copyFileSync(transferFile(a),transferFile(b));
+    const db=join(b,'.memory/runtime/state.sqlite'),before=readFileSync(db);
+    const plan=prepareImport(b,snapshot.hash!);
+    expect(plan.merge?.alternatives.join()).toContain('signing');
+    expect(()=>plan.apply()).toThrow('TRANSFER_CONFIRM');
+    expect(readFileSync(db).equals(before)).toBe(true);
+    const result=plan.apply({acceptAlternatives:true});
+    expect(readFileSync(join(result.backup!,'.memory/runtime/state.sqlite')).equals(before)).toBe(true);
+    s=new MemoryStore(b,{readOnly:true});
+    try {expect(s.current('signing')?.text).toBe('Sign builds.');} finally {s.close();}
+  });
 }));

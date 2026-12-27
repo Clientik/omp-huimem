@@ -72,6 +72,29 @@ function counts(r:Audit|Audit['sessions'][number],t:UiLanguage['text']) {
     t(`linked messages ${r.verified}/${r.verified+r.broken}`,`связанные сообщения ${r.verified}/${r.verified+r.broken}`)].filter(Boolean).join(' · ');
 }
 
+function auditSummary(report:Audit,t:UiLanguage['text']) {
+  return counts(report,t)+'\n'+t(`Sessions unavailable: ${report.unreadable}/${report.sessions.length} · messages without links: ${report.unlinked}`,
+    `Недоступно сессий: ${report.unreadable}/${report.sessions.length} · сообщений без связи: ${report.unlinked}`);
+}
+
+// Separate from installation: unavailable profile files are not a failed SQL
+// import. Only counts reach the human; the model gets no attachment access.
+export async function transferAudit(ctx:any,language:UiLanguage,profile:string,ready:()=>boolean) {
+  const t=language.text,root=ctx.cwd;
+  try {
+    const project=await nativeProject(ctx,profile);
+    if(!ready()) return;
+    const r=await auditProject(project,readOnly(root,readLinks));
+    if(!ready()) return;
+    const issue=r.missing || r.damaged || r.unsupported || r.broken || r.unreadable;
+    ctx.ui.notify(auditSummary(r,t)+(issue?t('\nCheck sessions and attachments on the source device.','\nПроверьте сессии и вложения на исходном устройстве.'):''),
+      issue?'warning':'info');
+  } catch {
+    if(ready()) ctx.ui.notify(t('Native sessions and attachments not verified. Open “Check sessions and attachments” in OMP.',
+      'Исходные сессии и вложения не проверены. Откройте «Проверить сессии и вложения» в OMP.'),'warning');
+  }
+}
+
 // A full disk scan is explicit. No history scan, CLI or Git command in the
 // capture path. Export and import independently verify the selected session.
 export async function sessionScreen(ctx:any,language:UiLanguage,agentDir:()=>Promise<string>,ready:()=>boolean) {
@@ -84,8 +107,7 @@ export async function sessionScreen(ctx:any,language:UiLanguage,agentDir:()=>Pro
     ui.notify(t('Checking local OMP messages and attachment hashes…','Проверяю сообщения OMP и хеши локальных вложений…'),'info');
     const report=await auditProject(project,links);
     if(!ready()) return;
-    const title=counts(report,t)+'\n'+t(`Sessions unavailable: ${report.unreadable}/${report.sessions.length} · messages without links: ${report.unlinked}`,
-      `Недоступно сессий: ${report.unreadable}/${report.sessions.length} · сообщений без связи: ${report.unlinked}`);
+    const title=auditSummary(report,t);
     const transport={root,agentDir:profile,sessionDir:project.sessionDir,currentId,ready,
       verify:(file:string,blobDir:string,id:string)=>verifySession({...project,blobDir},links,file,id)};
     const options:{label:string;description:string;run:()=>Promise<void>}[]=[];

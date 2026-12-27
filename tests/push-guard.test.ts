@@ -1,7 +1,7 @@
 import { expect,test } from 'bun:test';
 import { execFileSync } from 'node:child_process';
 import { join } from 'node:path';
-import { mkdtempSync, writeFileSync, readFileSync, rmSync, existsSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, writeFileSync, readFileSync, rmSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { pushGuard, setPushGuard } from '../src/memory/push-guard';
 
@@ -12,6 +12,17 @@ function checkout(fn:(root:string,path:string)=>void) {
     fn(root,join(root,'.git','hooks','pre-push'));
   }finally{rmSync(root,{recursive:true,force:true});}
 }
+test('a session database or a tracked WAL alone also prevents mixing live memory and snapshots',()=>checkout(root=>{
+  for(const name of ['state.sqlite-wal',`scopes/${'a'.repeat(64)}/.memory/runtime/state.sqlite`]) {
+    const path='.memory/runtime/'+name;
+    mkdirSync(join(root,path,'..'),{recursive:true});
+    writeFileSync(join(root,path),'tracked');
+    execFileSync('git',['-C',root,'update-index','--add',path]);
+    expect(pushGuard(root).tracked).toBe(true);
+    execFileSync('git',['-C',root,'update-index','--force-remove',path]);
+    expect(pushGuard(root).tracked).toBe(false);
+  }
+}));
 test('removing push confirmation restores the original Git LFS hook byte for byte',()=>checkout((root,path)=>{
   const original='#!/bin/sh\ncommand -v git-lfs >/dev/null 2>&1 || { printf >&2 "missing"; exit 2; }\ngit lfs pre-push "$@"\n';
   writeFileSync(path,original,{mode:0o755});

@@ -9,6 +9,7 @@ import { apply, audit } from '../memory/adr-audit';
 import { initProject, protectRuntime } from '../memory/starter';
 import { hasHistory as historyExists, type ProjectEntry } from '../memory/project-entry';
 import { restoreProjectBackup } from '../memory/restore';
+import { recoveryPath } from '../memory/transfer-safety';
 import { guardScopePath } from '../memory/scopes';
 import { wikiLint } from '../memory/wiki';
 import type { Advice, MemoryHealth } from './memory-health';
@@ -767,13 +768,16 @@ export function registerSettingsCommand(pi: any, deps: CommandDeps) {
     if(gap==='sidecars') return ctx.ui.notify(t('SQLite companion files exist without state.sqlite. Preserve the entire runtime directory and check the backup before restoring.','Есть журналы SQLite без исходной базы. Сохраните весь каталог runtime и проверьте резервную копию перед восстановлением.'),'warning');
     if(gap==='lfs') return ctx.ui.notify(t('Run git lfs pull with OMP closed. The local file is only a pointer; it was not opened.','Закройте OMP и выполните git lfs pull. Вместо базы получен указатель, он не открывался.'),'warning');
     const canImport=existsSync(resolve(root,'.memory/transfer.huimem'));
+    const canRecover=!canImport && existsSync(recoveryPath(root,await deps.agentDir()));
+    guard();
     const choice=await select(ctx,`huimem · ${root} · ${t('Project files found, no local history','Файлы проекта найдены, локальной истории нет')}`,[
       {label:t('Restore from backup','Восстановить из резервной копии'),description:t('Use an offline .memory backup of this project. Restore only the project database, never settings or documents.','Локальная резервная копия .memory этого проекта. Восстанавливается только база проекта, никогда настройки или документы.')},
       {label:t('Start from documents','Начать с документов'),description:t('Keep the documents and start an empty local history. Markdown cannot restore conversations or decisions.','Документы остаются, локальная история начинается пустой. Markdown не вернёт диалоги и решения.')},
       {label:t('Skip','Пропустить'),description:t('Do not capture messages or run reviews here. Reopen /huimem when ready.','Здесь не захватывать сообщения и не запускать разборы. Откройте /huimem, когда будете готовы.')},
       ...(canImport?[{label:t('Import Git snapshot','Загрузить снимок из Git'),description:t('Check the project history and session memory before importing.','Проверить историю проекта и память сессий перед загрузкой.')}]:[]),
+      ...(canRecover?[{label:t('Compare local backup','Сравнить с локальной копией'),description:t('Check the recovery snapshot for this checkout in your OMP profile.','Проверить страховочную копию этого проекта в профиле OMP.')}]:[]),
     ]);
-    if(choice===3 && canImport) {await deps.transfer(ctx); return;}
+    if(choice===3 && (canImport || canRecover)) {guard();await deps.transfer(ctx);return;}
     if(choice!==0 && choice!==1) {deps.entry.defer(root);deps.closeOffer();return;}
     const backup=choice===0 ? (await ctx.ui.input(t('Absolute path to the trusted backup .memory folder','Абсолютный путь к доверенной резервной папке .memory'),''))?.trim() : undefined;
     guard();

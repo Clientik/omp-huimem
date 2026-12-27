@@ -2,8 +2,10 @@ import { Database } from 'bun:sqlite';
 import { chmodSync, closeSync, copyFileSync, fsyncSync, linkSync, lstatSync, mkdirSync, mkdtempSync, openSync, rmSync } from 'node:fs';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { MemoryStore } from './core';
-import { learningRead, learningReport, learningStatus } from './learning';
+import { verifiedReviews } from './learning';
 import { guardScopePath } from './scopes';
+import { readLinks } from './session-audit';
+import { validateRecordHistory } from './reconcile';
 
 const stat=(path:string)=>lstatSync(path,{throwIfNoEntry:false});
 function requireEmpty(target:string) {
@@ -29,14 +31,13 @@ export function validateBackup(staging:string) {
       throw new Error('FOREIGN_SCHEMA: unexpected SQLite triggers or views');
     if(store.db.query("SELECT 1 FROM meta WHERE key='learning.v1.owner'").get())
       throw new Error('RESTORE_REVIEW_ACTIVE: stop learning in the original project and make a new backup.');
+    validateRecordHistory(store.db);
     const {records}=store.visibleCounts();
+    readLinks(store); // Also rejects orphan or duplicate native addresses, without opening any OMP journals.
     store.db.query('SELECT run,summary,time FROM checkpoints LIMIT 0').all();
-    const {reviewedBatches}=learningReport(store); // Validates the cursor hash and all receipt bodies and counts.
-    const {lastPacket}=learningStatus(store);
-    if(lastPacket ? !learningRead(store,lastPacket).found : reviewedBatches!==0)
-      throw new Error('LEARN_STATE: the last review receipt is missing.');
+    const reviews=verifiedReviews(store);
     const episodes=store.db.query<{n:number},[]>('SELECT count(*) n FROM episodes').get()!.n;
-    return {episodes,records};
+    return {episodes,records,reviews};
   } finally {store.close();}
 }
 

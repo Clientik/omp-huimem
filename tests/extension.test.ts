@@ -2,7 +2,10 @@ import { describe, test, expect } from 'bun:test';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync, symlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import { setImmediate as nextTurn } from 'node:timers/promises';
+import { execFileSync } from 'node:child_process';
 import { MemoryStore } from '../src/memory/core';
+import { inspectTransfer, TRANSFER_PATH } from '../src/memory/transfer';
+import { recoveryPath } from '../src/memory/transfer-safety';
 import { readLink } from '../src/memory/session-audit';
 import { openReview } from '../src/memory/learning';
 import { LIMITS } from '../src/memory/settings';
@@ -2545,6 +2548,139 @@ test('transfer menu requires explicit consent on both devices, protects the expo
     expect(item.details.source.quote).toBe(quote);
     expect(existsSync(join(b.dir,'.memory/settings.json'))).toBe(false);
   }finally{b.clean();a.clean();}
+});
+
+test('a tracked database blocks pull before bash runs; fetch remains available and the local rescue copy can be opened',async()=>{
+  const f=fixture(),profile=fixture();
+  try {
+    install(f.pi,{agentDir:profile.dir});
+    execFileSync('git',['init','-q',f.dir]);
+    const s=new MemoryStore(f.dir);s.capture('seed','user','Do not lose this.');s.close();
+    execFileSync('git',['-C',f.dir,'add','-f','--','.memory/runtime/state.sqlite']);
+    scriptedUi(f,[]);
+    await f.handlers.before_agent_start({prompt:'Update project.'},f.ctx);
+    const shell=(command:string)=>f.handlers.tool_call({toolName:'bash',input:{command}},f.ctx);
+    expect(await shell('git fetch origin')).toBeUndefined();
+    const blocked=await shell('git status && git pull --ff-only');
+    expect(blocked?.block).toBe(true);
+    expect(blocked.reason).toContain('GIT_TRACKED_DATABASE');
+    expect(existsSync(join(f.dir,'.memory/transfer.huimem'))).toBe(false);
+    const screens=scriptedUi(f,['More','Transfer memory',starting('Compare local backup'),false]);
+    await f.commands.huimem.handler('',f.ctx);
+    expect(screens.some(s=>s.labels.some(l=>l.startsWith('Compare local backup')))).toBe(true);
+    expect(f.notices.some(n=>typeof n==='string' && n.includes('TRANSFER_ERROR'))).toBe(false);
+  }finally{f.clean();profile.clean();}
+});
+
+test('shutdown protects tracked history outside the project, even when the next checkout has unrelated history',async()=>{
+  const f=fixture(),profile=fixture();
+  try {
+    install(f.pi,{agentDir:profile.dir});
+    execFileSync('git',['init','-q',f.dir]);
+    const db=join(f.dir,'.memory/runtime/state.sqlite');
+    const first=new MemoryStore(f.dir);first.capture('old','user','Local work.');first.close();
+    execFileSync('git',['-C',f.dir,'add','-f','--','.memory/runtime/state.sqlite']);
+    await memoryBlock(f,'Latest message.');
+    await f.handlers.session_shutdown({},f.ctx);
+    const rescue=recoveryPath(f.dir,profile.dir);
+    const saved=inspectTransfer(f.dir,rescue);
+    expect(saved.episodes).toBe(2);
+    rmSync(db);
+    const next=new MemoryStore(f.dir);next.capture('new','user','Incoming copy.');next.close();
+    await memoryBlock(f,'Different checkout.');
+    await f.handlers.session_shutdown({},f.ctx);
+    expect(inspectTransfer(f.dir,rescue).hash).toBe(saved.hash);
+    expect(existsSync(join(f.dir,TRANSFER_PATH))).toBe(false);
+  }finally{f.clean();profile.clean();}
+});
+
+test('a project can recover from a tracked file disappearing, without authorizing any Git export',async()=>{
+  const f=fixture(),profile=fixture();
+  try {
+    install(f.pi,{agentDir:profile.dir});
+    execFileSync('git',['init','-q',f.dir]);
+    const seed=new MemoryStore(f.dir),id=seed.capture('old','user','Keep my original words.');seed.close();
+    execFileSync('git',['-C',f.dir,'update-index','--add','.memory/runtime/state.sqlite']);
+    await memoryBlock(f,'Latest message.');
+    await f.handlers.session_shutdown({},f.ctx);
+    const db=join(f.dir,'.memory/runtime/state.sqlite');
+    expect(existsSync(db+'-wal')).toBe(false);
+    expect(existsSync(db+'-shm')).toBe(false);
+    rmSync(db);
+    for(const consent of [false,true]) {
+      scriptedUi(f,[starting('Compare local backup'),starting('Compare local backup'),consent]);
+      await f.commands.huimem.handler('',f.ctx);
+      expect(existsSync(db)).toBe(consent);
+    }
+    const restored=new MemoryStore(f.dir,{readOnly:true});
+    try {expect(restored.episode(id)?.text).toBe('Keep my original words.');} finally {restored.close();}
+    expect(existsSync(join(f.dir,TRANSFER_PATH))).toBe(false);
+  }finally{f.clean();profile.clean();}
+});
+
+test('comparing a checkout with the private backup keeps both tails; raw rollback data stays out of Git',async()=>{
+  const f=fixture(),profile=fixture(),other=fixture();
+  try {
+    install(f.pi,{agentDir:profile.dir});
+    const git=(...args:string[])=>execFileSync('git',['-C',f.dir,...args],{encoding:'utf8'});
+    git('init','-q');
+    const db=join(f.dir,'.memory/runtime/state.sqlite'),copy=join(other.dir,'.memory/runtime/state.sqlite');
+    const shared=new MemoryStore(f.dir);shared.capture('base','user','Original source.');shared.close();
+    git('update-index','--add','.memory/runtime/state.sqlite');
+    mkdirSync(join(other.dir,'.memory/runtime'));writeFileSync(copy,readFileSync(db));
+    await memoryBlock(f,'Local only.');
+    await f.handlers.session_shutdown({},f.ctx);
+    const remote=new MemoryStore(other.dir);remote.capture('other','user','Remote only.');remote.close();
+    const incoming=readFileSync(copy);writeFileSync(db,incoming);
+    for(const consent of [false,true]) {
+      scriptedUi(f,['More','Transfer memory',starting('Compare local backup'),consent]);
+      await f.commands.huimem.handler('',f.ctx);
+      if(!consent) expect(readFileSync(db).equals(incoming)).toBe(true);
+    }
+    const s=new MemoryStore(f.dir,{readOnly:true});
+    try {
+      expect(s.db.query('SELECT text FROM episodes ORDER BY text').values()).toEqual([['Local only.'],['Original source.'],['Remote only.']]);
+    } finally {s.close();}
+    expect(git('ls-files','--others','--','.memory/runtime')).not.toContain('transfer-');
+    const backup=f.notices.find(n=>typeof n==='string' && n.includes('Backup: '))?.split('Backup: ')[1];
+    expect(readFileSync(join(backup,'.memory/runtime/state.sqlite')).equals(incoming)).toBe(true);
+  }finally{f.clean();profile.clean();other.clean();}
+});
+
+test('only a local opt-in prepares a snapshot before push, never stages it or overwrites a received snapshot',async()=>{
+  const f=fixture(),profile=fixture();
+  try {
+    install(f.pi,{agentDir:profile.dir});
+    const git=(...args:string[])=>execFileSync('git',['-C',f.dir,...args],{encoding:'utf8'});
+    git('init','-q');
+    const seed=new MemoryStore(f.dir);seed.capture('seed','user','Original.');seed.close();
+    const push=()=>f.handlers.tool_call({toolName:'bash',input:{command:'git push origin main'}},f.ctx);
+    const opt=async(on:boolean)=>{
+      scriptedUi(f,['More','Transfer memory',starting('Enable automatic preparation'),on]);
+      await f.commands.huimem.handler('',f.ctx);
+    };
+    const file=join(f.dir,TRANSFER_PATH);
+    await opt(false);
+    await memoryBlock(f,'Manual transfer.');
+    expect(await push()).toBeUndefined();
+    expect(existsSync(file)).toBe(false);
+    await opt(true);
+    const before=readFileSync(file);
+    await memoryBlock(f,'Auto transfer.');
+    expect((await push())?.reason).toContain('TRANSFER_PREPARED');
+    expect(inspectTransfer(f.dir).episodes).toBe(3);
+    expect(git('ls-files','--',TRANSFER_PATH)).toBe('');
+    expect(await push()).toBeUndefined();
+    writeFileSync(file,before);
+    await f.handlers.session_shutdown({},f.ctx);
+    expect(readFileSync(file).equals(before)).toBe(true);
+    scriptedUi(f,['More','Transfer memory',starting('Disable automatic preparation'),true]);
+    await f.commands.huimem.handler('',f.ctx);
+    await memoryBlock(f,'Manual again.');
+    expect(await push()).toBeUndefined();
+    await f.handlers.session_shutdown({},f.ctx);
+    expect(readFileSync(file).equals(before)).toBe(true);
+  }finally{f.clean();profile.clean();}
 });
 
 test('/huimem opens a settings screen in the terminal and applies choices through the same checks', async () => {

@@ -40,10 +40,11 @@ const lfs=/^#!\/bin\/sh\r?\ncommand -v git-lfs >\/dev\/null 2>&1 \|\| \{ [^\r\n]
 export type PushGuard={state:'unavailable'|'custom'|'off'|'on'|'legacy';path?:string;content?:string;tracked:boolean};
 
 const git=(root:string,args:string[])=>spawnSync('git',['--no-optional-locks','-c','core.fsmonitor=false','-C',root,...args],
-  {encoding:'utf8',timeout:3000,windowsHide:true,maxBuffer:16384});
+  {encoding:'utf8',timeout:3000,windowsHide:true,maxBuffer:256*1024});
 
 export function tracksDatabase(root:string) {
-  const result=git(root,['ls-files','--','.memory/runtime/state.sqlite']);
+  const paths=['.memory/runtime/state.sqlite',':(glob).memory/runtime/scopes/*/.memory/runtime/state.sqlite'];
+  const result=git(root,['ls-files','--',...paths.flatMap(path=>[path,path+'-wal',path+'-shm',path+'-journal'])]);
   return result.status===0 ? result.stdout.length>0 : undefined;
 }
 

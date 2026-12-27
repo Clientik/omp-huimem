@@ -61,8 +61,8 @@ export function diagnoseMemory(root:string,ru=false):DoctorReport {
   if(tracked) add('warning','GIT_TRACKED_DATABASE','.memory/runtime/state.sqlite',
     t('Git tracks the live database. Even a fast-forward pull can partially update this checkout while OMP is running.',
       'Git отслеживает рабочую базу. Даже pull --ff-only может обновить только часть файлов.'),
-    t('Do not pull or replace memory from this session. Close all OMP writers, back up the entire runtime including WAL on both devices, then compare histories offline.',
-      'Не выполняйте pull и не заменяйте память из этого сеанса. Закройте все окна проекта, сохраните весь runtime с WAL на обеих машинах и сверьте истории отдельно.'));
+    t('Fetch only. Close all OMP writers, preserve runtime with WAL on both devices, then compare copies in /huimem → More → Transfer memory.',
+      'Допустим только fetch. Закройте все окна проекта, сохраните runtime с WAL на обеих машинах. Сверка копий: /huimem → Ещё → Перенос памяти.'));
   let records:ReturnType<MemoryStore['inspectRecords']>|undefined;
   const gap=historyGap(root);
   if(gap==='sidecars') {
@@ -119,8 +119,8 @@ export function diagnoseMemory(root:string,ru=false):DoctorReport {
         if(tracked && projection?.state==='conflict')
           add('warning','PROJECTION_CONFLICT',projection.path,
             t('The readable registry differs from the Git-tracked database.','Текстовый реестр расходится с рабочей базой в Git.'),
-            t('Preserve both versions. Check for an interrupted checkout before any sync or recovery.',
-              'Сохраните обе версии. Проверьте, не прервалось ли обновление Git, до синхронизации или восстановления.'));
+            t('Preserve both versions. Check for an interrupted checkout and compare the local backup in /huimem → More → Transfer memory before any sync.',
+              'Сохраните обе версии. Проверьте, не прервалось ли обновление Git. До синхронизации сравните локальную копию в /huimem → Ещё → Перенос памяти.'));
         else if(projection && (projection.state==='conflict' || projection.state==='pending'))
           add('warning','PROJECTION_'+projection.state.toUpperCase(),projection.path,t(projection.error ?? 'Readable registry is not synchronized.','Текстовая копия реестра не синхронизирована.'),
             t('Preserve and reconcile any manual edits, then run /huimem sync. Doctor does not publish files.','Сохраните и согласуйте ручные правки, затем выполните /huimem sync. Диагностика не публикует файлы.'));

@@ -25,6 +25,15 @@ function narrower(paths:string[], base?:string[]) {
   });
 }
 
+// The same choice cannot have incompatible verdicts, including when the two
+// records were created in different checkouts and have different IDs.
+export function choiceConflict(c:Change,other:Change,statement:string,normalize:(text:string)=>string) {
+  const sameScope=other.exceptionTo===c.exceptionTo && (!c.exceptionTo || c.when?.paths.some(p=>other.when?.paths.includes(p)));
+  if(sameScope && c.topic && other.topic===c.topic) return 'This decision topic already has a verdict';
+  if(sameScope && other.status!==c.status && (other.status==='rejected' || c.status==='rejected') && normalize(other.text)===statement)
+    return 'The same choice has an explicit rejection';
+}
+
 // Called after source and version checks, under the same write lock as insertion.
 // A topic is an explicit single choice, not a keyword. Linked choices can coexist.
 export function reviewDecisions(changes:Change[], current:readonly Basis[], newerUser:(next:Change,old:Change)=>boolean,
@@ -76,10 +85,8 @@ export function reviewDecisions(changes:Change[], current:readonly Basis[], newe
     for(const row of choices) {
       const other=row.data;
       if(other.id===c.id || other.id===c.exceptionTo || other.exceptionTo===c.id) continue;
-      const sameScope=other.exceptionTo===c.exceptionTo && (!c.exceptionTo || c.when?.paths.some(p=>other.when?.paths.includes(p)));
-      if(sameScope && c.topic && other.topic===c.topic) conflict(row,'This decision topic already has a verdict');
-      if(sameScope && other.status!==c.status && (other.status==='rejected' || c.status==='rejected') && normalize(other.text)===statement)
-        conflict(row,'The same choice has an explicit rejection');
+      const reason=choiceConflict(c,other,statement,normalize);
+      if(reason) conflict(row,reason);
       if(c.links?.includes(other.id) && reviews.length<30)
         reviews.push({type:'requirement',previous:basis(other,row.version),incoming:next});
     }

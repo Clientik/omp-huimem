@@ -101,6 +101,11 @@ test('ordinary memory snapshots retain the address without embedding the native 
   } finally {t.close();}
 }));
 
+test('a damaged link is caught before publishing an apparently valid database snapshot',()=>sample(async({s,root,id})=>{
+  s.db.query('UPDATE meta SET value=? WHERE key=?').run('not a valid address','native.v1:'+id);
+  expect(()=>exportTransfer(root)).toThrow('SESSION_LINK');
+}));
+
 test('a search finds an old user attachment, not the assistant copy; a stale selection cannot return replacement bytes',()=>sample(async({project,entry,rows})=>{
   rows.push({...entry,id:'copy',message:{...entry.message,role:'assistant'}});
   const found=await searchAttachments(project,'approved file',0,10);
